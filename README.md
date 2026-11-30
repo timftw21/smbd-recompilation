@@ -10,7 +10,7 @@
 
 An unofficial native version of the original Xbox game for Windows, Linux x86-64, and Steam Deck, built around accurate gameplay, original presentation, and enhancements. This fan project is independent of SEGA. You must provide your own US Xbox game disc image. Original game files are not distributed here.
 
-**1.0.0 is the latest public release.** Bugs, slowdowns, and stops in untested game modes are still possible. Linux and Steam Deck support needs more testing. macOS remains a planned target.
+**1.0.0 is the latest public release.** Bugs, slowdowns, and stops in untested game modes are still possible. Linux and Steam Deck support needs more testing.
 
 ## AI disclosure
 
@@ -53,7 +53,7 @@ OpenAI Codex and Anthropic Claude have assisted with development and research. C
 - Testing every stage, game mode, and progression path.
 - Wider visual, audio, and gameplay comparisons against the original Xbox release.
 - Sustained 360 Hz performance. Selecting a refresh rate does not guarantee the hardware can reach it.
-- Linux and Steam Deck hardware validation, and a native macOS port.
+- Linux and Steam Deck hardware validation.
 
 ## Getting started
 
