@@ -186,3 +186,7 @@ Game code is translated ahead of time into native C++23. Xbox services use nativ
 - XboxDev, xemu, and Cxbx-Reloaded: documented system and graphics behavior used as research references.
 
 See [DESIGN.txt](DESIGN.txt), the [research notes](knowledge/), and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for requirements, evidence, and dependency notices. Disc images, extracted game assets, generated game sources, saves, and local diagnostics are intentionally excluded from this repository.
+
+## License
+
+This project's source code is licensed under the [GNU General Public License v3.0](LICENSE) (GPL-3.0-only). Third-party components keep their own licenses, listed in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). The license does not cover Super Monkey Ball Deluxe itself or any of its game files, which remain the property of their respective owners and are not distributed here.
