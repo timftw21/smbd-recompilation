@@ -5,11 +5,15 @@ case ${XDG_DATA_HOME:-} in
     /*) data=$XDG_DATA_HOME ;;
     *) data=${HOME:?}/.local/share ;;
 esac
-mkdir -p -- "$data/smbd-recompilation/logs"
-# The game rejects storage paths that cross links, so resolve links above the
-# data folder once, such as a symlinked $HOME or /home on Fedora Atomic.
-SMBD_DATA_DIR=$(readlink -f -- "$data/smbd-recompilation")
+# Resolve the parent (e.g. /home on Fedora Atomic) before adding the game's folder.
+mkdir -p -- "$data"
+SMBD_DATA_DIR=$(cd -P -- "$data" && printf '%s/smbd-recompilation' "${PWD%/}")
 export SMBD_DATA_DIR
+if [ -L "$SMBD_DATA_DIR" ] || [ -L "$SMBD_DATA_DIR/logs" ]; then
+    echo 'The game data and log folders cannot be symbolic links.' >&2
+    exit 1
+fi
+mkdir -p -- "$SMBD_DATA_DIR/logs"
 export LD_LIBRARY_PATH="$appdir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export DXVK_LOG_PATH="${DXVK_LOG_PATH:-$SMBD_DATA_DIR/logs}"
 

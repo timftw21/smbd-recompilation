@@ -79,12 +79,23 @@ int run(int argc,char** argv,bool restarting=false) {
     const auto startup_started=std::chrono::steady_clock::now();
     std::uint64_t frame_limit=0,seconds=0,capture_at=1,performance_at=1,performance_frames=3600,motion_at=2600,motion_frames=120,benchmark_ticks=0,restart_at=0;
     std::filesystem::path capture,timeline,report,call_trace,frame_capture,storage,performance_output,motion_report;
-    const auto assets=application_root();
-    auto root=assets;
+    std::filesystem::path root;
 #ifdef __linux__
-    // Links above the data folder (a symlinked $HOME) are resolved once; storage checks reject links below it.
-    if(const char* data=std::getenv("SMBD_DATA_DIR");data && *data) root=std::filesystem::weakly_canonical(std::filesystem::absolute(data));
+    if(const char* data=std::getenv("SMBD_DATA_DIR");data && *data) {
+        // Resolve a linked home but keep the game folder subject to the storage checks.
+        auto path=std::filesystem::absolute(data);
+        while(path.has_relative_path() && (!path.has_filename() || path.filename()==".")) path=path.parent_path();
+        root=std::filesystem::weakly_canonical(path.parent_path())/path.filename();
+        if(std::filesystem::is_symlink(root) || std::filesystem::is_symlink(root/"logs"))
+            throw std::runtime_error("The game data and log folders cannot be symbolic links.");
+    }
 #endif
+    if(!restarting) {
+        if(root.empty()) smbd::initialize_diagnostics();
+        else smbd::initialize_diagnostics(root/"logs");
+    }
+    const auto assets=application_root();
+    if(root.empty()) root=assets;
     std::filesystem::path settings_path=root/"data/local/settings.cfg",settings_capture,executable_override,disc_override;
     bool hidden=false,stop_after_input=false,muted=false,capture_at_set=false,performance_limits_set=false,trace_storage=false;
     std::vector<std::uint32_t> watches;
@@ -691,7 +702,6 @@ int game_main(int argc,char** argv) {
 #ifdef _WIN32
     attach_parent_console();
 #endif
-    smbd::initialize_diagnostics();
     try {bool restarting=false;for(;;) {const int result=run(argc,argv,restarting);if(result!=4) return result;restarting=true;}}
     catch(const std::exception& error) {
         smbd::diagnostic_record("{\"type\":\"error\",\"message\":"+smbd::json(error.what())+'}');
