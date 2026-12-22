@@ -342,7 +342,8 @@ public:
         if (mnemonic=="fnsave" || mnemonic=="fninit")
             body << "    cpu.floating.instruction=cpu.floating.data=0;\n    cpu.floating.opcode=cpu.floating.code_selector=cpu.floating.data_selector=0;\n";
     }
-    void instruction(const Instruction& instruction,std::string_view prologue={},bool ordered_sse=false) {
+    void instruction(const Instruction& instruction,std::string_view prologue={},bool ordered_sse=false,
+                     std::uint32_t following=0) {
         const auto& ins = instruction.decoded;
         const auto& operands = instruction.operands;
         const auto next = instruction.address + ins.length;
@@ -1625,7 +1626,7 @@ public:
                 body << "    default: throw smbd::NativeBoundary(target,\"call target is outside its verified table\");\n    }\n";
             } else body << "smbd::invoke_native(cpu,memory,target);\n";
             body << "    if (cpu.eip != " << constant(next)
-                 << ") throw std::runtime_error(\"Unexpected return from call at " << hex32(instruction.address) << "\");\n"
+                 << ") smbd::unexpected_return(" << constant(instruction.address) << ");\n"
                  << "    restore();\n";
             if(map_aspect) body << "    if(cpu.ultrawide) memory.store<std::uint32_t>(0x73F0ECU,aspect);\n";
             break;
@@ -1870,7 +1871,7 @@ public:
                 x87(instruction);
             } else throw std::runtime_error("Instruction has no native lowering yet");
         }
-        if (!terminator && checked_ranges.empty()) body << "    goto " << label(next) << ";\n";
+        if (!terminator && checked_ranges.empty() && next!=following) body << "    goto " << label(next) << ";\n";
         body << "}\n";
     }
 };
@@ -2017,7 +2018,8 @@ LoweredFunction lower(const Function& function) {
     emitter.calls=!emitter.loop_headers.empty();
     constexpr std::uint32_t checked_blocks[][3]={{0x21BE0,0x21C35,0x21D54},
         {0x21BE0,0x21D7A,0x21E94},{0x2F4A0,0x2F557,0x2F584}};
-    for (const auto& [pc, instruction] : function.instructions) {
+    for (auto at=function.instructions.begin();at!=function.instructions.end();++at) {
+        const auto& [pc,instruction]=*at;
         try {
             const auto begin=emitter.body.view().size();
             std::string prologue;
@@ -2027,7 +2029,8 @@ LoweredFunction lower(const Function& function) {
                     ordered_sse=true;
                     if(pc==start) prologue=checked_simd_block(function,emitter,start,end);
                 }
-            emitter.instruction(instruction,prologue,ordered_sse);
+            const auto following=std::next(at);
+            emitter.instruction(instruction,prologue,ordered_sse,following==function.instructions.end()?0:following->first);
             const auto code=emitter.body.view().substr(begin);
             if(code.contains("frame_") || code.contains("native_stage_") || code.contains("native_menu_layout"))
                 result.timing_sites.emplace_back(pc,code);

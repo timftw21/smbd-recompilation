@@ -74,10 +74,13 @@ offline shader compilation, native compilation and ThinLTO linking use up
 to three workers by default. Use -Workers 1 or 2 on machines with less memory.
 Ghidra has a 3 GiB heap and two analysis threads.
 Windows builds use clang-cl, LLD and Ninja Multi-Config, with precompiled
-headers for CPU and video code and cached ThinLTO. The script loads the x64 SDK environment
+headers for the core, tool, CPU and video code and cached ThinLTO.
+The script loads the x64 SDK environment
 and refreshes incompatible compiler metadata while retaining extracted files,
 analysis and generated sources. Both executables share a 1 GiB link cache.
-Generated game code uses 512 source partitions, matching the Burnout workflow.
+By default, Windows compiles the 512 generated source files in groups of
+eight. Editing a generated file rebuilds its group. Profile generation and
+profile-guided builds keep the files separate to preserve profile boundaries.
 The changing function registry and runtime dispatcher are native objects, so
 their changes cannot be imported into every game shard. Game functions retain
 ThinLTO.

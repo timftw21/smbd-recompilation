@@ -4,15 +4,51 @@
 #include "file.h"
 #include <algorithm>
 #include <cmath>
+#include <format>
 #include <map>
 #include <sstream>
 #include <unordered_map>
 
 namespace smbd {
+// Keep diagnostic formatting and exception handling out of generated functions.
+NativeBoundary::NativeBoundary(std::uint32_t address, std::string_view reason)
+    : std::runtime_error(std::format("Native boundary at 0x{:08X}: {}", address, reason)), address(address) {}
+GuestTrap::GuestTrap(unsigned vector, std::uint32_t address, std::uint32_t resume)
+    : std::runtime_error(std::format("Guest exception {} at 0x{:08X}", vector, address)),
+      vector(vector), address(address), resume(resume) {}
+void invoke_kernel(Cpu& cpu, Memory& memory, std::uint32_t ordinal) {
+    if (!cpu.kernel || ordinal>=cpu.kernel->entries.size() || !cpu.kernel->entries[ordinal])
+        throw std::runtime_error(std::format("Unbound Xbox kernel ordinal {} at 0x{:08X}", ordinal, cpu.eip));
+    HostFloatingScope host(cpu.floating);
+    cpu.kernel->entries[ordinal](cpu.kernel->context, cpu, memory);
+}
+void checkpoint(Cpu& cpu, std::uint32_t address) {
+    cpu.eip = address;
+    if (cpu.diagnostic) {
+        auto& diagnostic = *cpu.diagnostic;
+        if(address==diagnostic.break_address && !--diagnostic.break_hit)
+            throw NativeBoundary(address,"execution diagnostic breakpoint reached");
+        if (!diagnostic.remaining) throw NativeBoundary(address, "execution diagnostic budget exhausted");
+        --diagnostic.remaining;
+        diagnostic.history[diagnostic.visits++ % diagnostic.history.size()] = address;
+    }
+    if (cpu.preempt && !cpu.quantum_remaining) {
+        cpu.quantum_remaining = 1024;
+        cpu.preempt(cpu);
+    }
+}
+[[noreturn,gnu::cold]] void unexpected_return(std::uint32_t address) {
+    throw std::runtime_error(std::format("Unexpected return from call at 0x{:08X}",address));
+}
 [[noreturn,gnu::noinline,gnu::cold]] void Memory::range_error(std::uint32_t address,std::size_t size) {
     throw std::runtime_error(std::format("Guest memory access at 0x{:08X}, {} bytes, outside the mapped regions",address,size));
 }
+std::byte* Memory::checked_mapped_pointer(std::uint32_t address,std::size_t size) const {
+    if(auto* result=mapped_pointer(address,size)) return result;
+    range_error(address,size);
+}
 std::byte* Memory::mapped_pointer(std::uint32_t address,std::size_t size) const noexcept {
+    if(auto* result=page_pointer(address,size)) return result;
     for(unsigned i=0;i<region_count_;++i) {
         const auto& region=regions_[i];
         const auto offset=static_cast<std::uint64_t>(address)-region.base;

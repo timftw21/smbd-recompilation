@@ -420,6 +420,9 @@ target_link_libraries(smbd-tool PRIVATE smbd-core Zydis)
 if(MSVC)
     target_compile_options(smbd-core PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/utf-8>")
     target_compile_options(smbd-tool PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/utf-8>")
+    foreach(target IN ITEMS smbd-core smbd-tool)
+        target_precompile_headers(${target} PRIVATE <algorithm> <filesystem> <format> <map> <span> <vector>)
+    endforeach()
 endif()
 
 if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -466,13 +469,15 @@ if(SMBD_BATCH)
     endif()
     file(GLOB shards CONFIGURE_DEPENDS
         "${SMBD_BATCH}.[0-9][0-9].cpp" "${SMBD_BATCH}.[0-9][0-9][0-9].cpp")
-    if(MSVC)
-        # Retain instruction-address labels for debugging generated code.
-        set_source_files_properties(${shards} PROPERTIES COMPILE_OPTIONS /wd4102)
-    endif()
     # Keep C++ dependency flags out of MASM's command line.
     add_library(smbd-helpers OBJECT ${helper_sources})
     add_library(smbd-cpu STATIC "${SMBD_BATCH}" ${shards} src/cpu.cpp src/floating.cpp)
+    if(shards AND WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT SMBD_CPU_PROFILE)
+        # Parse the shared helpers once per small group of generated functions.
+        # Keep hand-written code, registry and profile instrumentation separate.
+        set_target_properties(smbd-cpu PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 8)
+        set_source_files_properties("${SMBD_BATCH}" src/cpu.cpp src/floating.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+    endif()
     # Registry and runtime dispatch changes must not invalidate guest ThinLTO imports.
     if(shards AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         set_property(SOURCE "${SMBD_BATCH}" src/cpu.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-fno-lto>")
@@ -484,7 +489,9 @@ if(SMBD_BATCH)
     target_link_libraries(smbd-cpu PUBLIC smbd-core PRIVATE smbd-helpers)
     target_include_directories(smbd-cpu PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     if(MSVC)
-        target_compile_options(smbd-cpu PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/utf-8>")
+        # Retain instruction-address labels for debugging generated code.
+        target_compile_options(smbd-cpu PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/utf-8>"
+            "$<IF:$<CXX_COMPILER_ID:Clang>,-Wno-unused-label,/wd4102>")
     endif()
     target_sources(smbd-tool PRIVATE src/cpu_diagnostics.cpp)
     if(WIN32)

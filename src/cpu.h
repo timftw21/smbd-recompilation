@@ -8,7 +8,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <format>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -79,29 +78,15 @@ struct Cpu {
 
 class NativeBoundary : public std::runtime_error {
 public:
-    NativeBoundary(std::uint32_t address, std::string_view reason)
-        : std::runtime_error(std::format("Native boundary at 0x{:08X}: {}", address, reason)), address(address) {}
+    NativeBoundary(std::uint32_t address, std::string_view reason);
     const std::uint32_t address;
 };
 inline bool checkpoint_due(Cpu& cpu) {
     const bool expired = cpu.preempt && !--cpu.quantum_remaining;
     return cpu.diagnostic || expired;
 }
-inline void checkpoint(Cpu& cpu, std::uint32_t address) {
-    cpu.eip = address;
-    if (cpu.diagnostic) {
-        auto& diagnostic = *cpu.diagnostic;
-        if(address==diagnostic.break_address && !--diagnostic.break_hit)
-            throw NativeBoundary(address,"execution diagnostic breakpoint reached");
-        if (!diagnostic.remaining) throw NativeBoundary(address, "execution diagnostic budget exhausted");
-        --diagnostic.remaining;
-        diagnostic.history[diagnostic.visits++ % diagnostic.history.size()] = address;
-    }
-    if (cpu.preempt && !cpu.quantum_remaining) {
-        cpu.quantum_remaining = 1024;
-        cpu.preempt(cpu);
-    }
-}
+void checkpoint(Cpu& cpu, std::uint32_t address);
+[[noreturn,gnu::cold]] void unexpected_return(std::uint32_t address);
 void invoke_native(Cpu& cpu, Memory& memory, std::uint32_t address);
 std::uint32_t read_port(Cpu&,std::uint16_t,unsigned);
 void write_port(Cpu&,std::uint16_t,unsigned,std::uint32_t);
@@ -110,9 +95,7 @@ void debug_print(Cpu&,Memory&,std::uint32_t resume);
 
 class GuestTrap : public std::runtime_error {
 public:
-    GuestTrap(unsigned vector, std::uint32_t address, std::uint32_t resume)
-        : std::runtime_error(std::format("Guest exception {} at 0x{:08X}", vector, address)),
-          vector(vector), address(address), resume(resume) {}
+    GuestTrap(unsigned vector, std::uint32_t address, std::uint32_t resume);
     const unsigned vector;
     const std::uint32_t address, resume;
 };
@@ -120,12 +103,10 @@ inline std::uint64_t read_timestamp(const Cpu& cpu) {
     if (!cpu.clock || !cpu.clock->read_cycles) throw std::runtime_error("Guest timestamp counter has no clock binding");
     return cpu.clock->read_cycles(cpu.clock->context);
 }
+void invoke_kernel(Cpu& cpu, Memory& memory, std::uint32_t ordinal);
 template<std::uint32_t Ordinal> void call_kernel(Cpu& cpu, Memory& memory) {
     static_assert(Ordinal > 0 && Ordinal < 512);
-    if (!cpu.kernel || !cpu.kernel->entries[Ordinal])
-        throw std::runtime_error(std::format("Unbound Xbox kernel ordinal {} at 0x{:08X}", Ordinal, cpu.eip));
-    HostFloatingScope host(cpu.floating);
-    cpu.kernel->entries[Ordinal](cpu.kernel->context, cpu, memory);
+    invoke_kernel(cpu,memory,Ordinal);
 }
 
 class Memory {
@@ -138,7 +119,6 @@ public:
     void* access(std::uint32_t address, std::size_t size) const { return pointer(address,size); }
     std::byte* try_access(std::uint32_t address,std::size_t size) const noexcept {
         if(contains_primary(address,size)) return bytes_.data()+std::uint32_t(address-base_);
-        if(auto* result=page_pointer(address,size)) return result;
         return mapped_pointer(address,size);
     }
     void map_dynamic(std::uint32_t base,std::span<std::byte> bytes);
@@ -219,10 +199,8 @@ private:
         return size<=0x100000000ULL && std::uint64_t(offset)+size<=bytes_.size() && (size || address>=base_);
     }
     std::byte* pointer(std::uint32_t address, std::size_t size) const {
-        if(contains_primary(address,size)) return bytes_.data()+std::uint32_t(address-base_);
-        if(auto* result=page_pointer(address,size)) return result;
-        if(auto* result=mapped_pointer(address,size)) return result;
-        range_error(address,size);
+        if(contains_primary(address,size)) [[likely]] return bytes_.data()+std::uint32_t(address-base_);
+        return checked_mapped_pointer(address,size);
     }
     std::byte* page_pointer(std::uint32_t address,std::size_t size) const noexcept {
         const auto& table=pages_[address>>(page_bits+table_bits)];
@@ -238,6 +216,7 @@ private:
     __declspec(noalias)
 #endif
     std::byte* mapped_pointer(std::uint32_t address,std::size_t size) const noexcept;
+    std::byte* checked_mapped_pointer(std::uint32_t address,std::size_t size) const;
     [[noreturn,gnu::cold]] static void range_error(std::uint32_t address,std::size_t size);
     std::uint32_t base_;
     std::span<std::byte> bytes_;

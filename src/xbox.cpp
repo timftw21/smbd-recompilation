@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cmath>
 #include <deque>
+#include <format>
 #include <immintrin.h>
 #include <map>
 #include <optional>

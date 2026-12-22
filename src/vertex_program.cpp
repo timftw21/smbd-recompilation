@@ -18,7 +18,12 @@ float nv_mul(float a,float b) {
  bool finite_inputs=(asuint(a)&0x7F800000)!=0x7F800000 && (asuint(b)&0x7F800000)!=0x7F800000;
  return nv_infinite(result) && finite_inputs ? asfloat((asuint(result)&0x80000000)|0x7F7FFFFF) : result;
 }
-float4 nv_mul4(float4 a,float4 b) { return float4(nv_mul(a.x,b.x),nv_mul(a.y,b.y),nv_mul(a.z,b.z),nv_mul(a.w,b.w)); }
+float4 nv_mul4(float4 a,float4 b) {
+ float4 result=a*b;
+ uint4 bits=asuint(result);
+ bool4 overflow=(bits&0x7FFFFFFF)==0x7F800000 && (asuint(a)&0x7F800000)!=0x7F800000 && (asuint(b)&0x7F800000)!=0x7F800000;
+ return (a==0 || b==0) ? 0 : (overflow ? asfloat((bits&0x80000000)|0x7F7FFFFF) : result);
+}
 float nv_slt(float a,float b) { return a<b || (asuint(a)==0x80000000 && asuint(b)==0) ? 1 : 0; }
 float4 nv_slt4(float4 a,float4 b) { return float4(nv_slt(a.x,b.x),nv_slt(a.y,b.y),nv_slt(a.z,b.z),nv_slt(a.w,b.w)); }
 float nv_rcc(float x) {
@@ -68,7 +73,7 @@ std::string ilu_operation(unsigned opcode) {
 }
 }
 namespace {
-std::string draw_source(const std::string& body) {
+std::string draw_source(const std::string& body,unsigned inputs=0xFFFF) {
     std::string source(helpers);
     source+=R"(
 cbuffer Program:register(b1) { float4 k[192]; float4 viewport; float4 fog_params; float4 uv_scales[4]; uint4 input_formats[4];
@@ -93,7 +98,9 @@ struct I {
 )";
     for(unsigned i=0;i<16;++i) source+=std::format("float4 v{}:TEXCOORD{};\n",i,i);
     source+="};\nstruct P { float4 p:SV_Position; float4 c:COLOR0; float4 s:COLOR1; float4 t0:TEXCOORD0; float4 t1:TEXCOORD1; float4 t2:TEXCOORD2; float4 t3:TEXCOORD3; float fog:TEXCOORD4; };\nP main(I input) { float4 v[16];\n";
-    for(unsigned i=0;i<16;++i) source+=std::format("v[{}]=vertex_input(input.v{},input_formats[{}][{}]);\n",i,i,i/4,i%4);
+    // Keep the common input signature, but only lower formats the program reads.
+    for(unsigned i=0;i<16;++i) if(inputs&(1U<<i))
+        source+=std::format("v[{}]=vertex_input(input.v{},input_formats[{}][{}]);\n",i,i,i/4,i%4);
     source+=body+R"(
 P p; float w=o[0].w;
 w=(asuint(w)&0x80000000) ? clamp(w,-asfloat(0x5F800000),-asfloat(0x1F800000)) : clamp(w,asfloat(0x1F800000),asfloat(0x5F800000));
@@ -183,6 +190,7 @@ VertexTranslation translate_vertex_program(const VertexProgram& program,bool lau
     if(program.start>=program.tokens.size()) throw std::runtime_error("NV2A vertex start exceeds 136 slots");
     VertexTranslation result;
     std::string body="float4 r[12]; float4 o[13]; int a0=0;\n[unroll] for(int i=0;i<12;++i) r[i]=0;\n[unroll] for(int i=0;i<13;++i) o[i]=float4(0,0,0,1);\n";
+    unsigned inputs=0;
     bool final=false;
     for(unsigned slot=program.start;slot<program.tokens.size();++slot) {
         const auto& t=program.tokens[slot];
@@ -197,7 +205,10 @@ VertexTranslation translate_vertex_program(const VertexProgram& program,bool lau
             if(type==1) {
                 if(index>12) throw std::runtime_error(std::format("NV2A slot {} reads reserved R{}",slot,index));
                 value=index==12?"o[0]":std::format("r[{}]",index);
-            } else if(type==2) value=std::format("v[{}]",input);
+            } else if(type==2) {
+                inputs|=1U<<input;
+                value=std::format("v[{}]",input);
+            }
             else if(type==3) {
                 if(!relative && constant>=192) throw std::runtime_error(std::format("NV2A slot {} reads invalid constant {}",slot,constant));
                 value=relative?std::format("((a0+{}>=0 && a0+{}<192)?k[a0+{}]:float4(0,0,0,0))",constant,constant,constant):std::format("k[{}]",constant);
@@ -247,7 +258,7 @@ VertexTranslation translate_vertex_program(const VertexProgram& program,bool lau
         result.source+="RWStructuredBuffer<float4> k:register(u0); StructuredBuffer<float4> inputs:register(t0);\n[numthreads(1,1,1)] void main(uint3 id:SV_DispatchThreadID) { float4 v[16]; [unroll] for(int i=0;i<16;++i) v[i]=inputs[i];\n"+body+"}\n";
     } else {
         if((result.output_masks[0]&14)!=14) throw std::runtime_error("NV2A vertex program does not write complete position XYZ");
-        result.source=draw_source(body);
+        result.source=draw_source(body,inputs);
     }
     return result;
 }

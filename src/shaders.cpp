@@ -146,8 +146,14 @@ float4 main(P p):SV_Target {
  r.t0=r.t1=r.t2=r.t3=float4(0,0,0,1);
  TEXTURE(0) TEXTURE(1) TEXTURE(2) TEXTURE(3)
  r.r0.a=stages[0].x?r.t0.a:1;
- // A separate build-time shader for each count removes unused stages.
- [unroll] for(uint stage=0;stage<COMBINER_COUNT;++stage) {
+ // Each shader has a fixed stage count. Keep the longer programs compact
+ // instead of duplicating the entire register and texture selection logic.
+#if COMBINER_COUNT > 2
+ [loop]
+#else
+ [unroll]
+#endif
+ for(uint stage=0;stage<COMBINER_COUNT;++stage) {
   uint4 words=combiners[stage];uint cf=words.z>>12,af=words.w>>12;
   float3 c0=rgb(r,(words.x>>24)&255,stage,false),c1=rgb(r,(words.x>>16)&255,stage,false);
   float3 c2=rgb(r,(words.x>>8)&255,stage,false),c3=rgb(r,words.x&255,stage,false);
