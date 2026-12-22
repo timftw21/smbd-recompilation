@@ -41,7 +41,9 @@ const std::vector<DiscEntry>& Disc::directory(const DiscEntry& entry) {
     // Child offsets are 16-bit multiples of four; read nodes, not the disc image.
     if (entry.size > 1024 * 1024) throw std::runtime_error("Directory exceeds 1 MiB inspection limit");
     const auto table = file_.read(entry.sector * sector_size, entry.size);
-    std::vector<std::uint32_t> pending{0};
+    // Disc builders fill an empty directory's sector with 0xFF.
+    std::vector<std::uint32_t> pending;
+    if(table.size()<2 || u16(table,0)!=0xFFFF) pending.push_back(0);
     std::unordered_set<std::uint32_t> seen;
     std::vector<DiscEntry> entries;
     while (!pending.empty()) {

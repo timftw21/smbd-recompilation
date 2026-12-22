@@ -13,8 +13,7 @@ std::string prepare_disc(const std::filesystem::path& image,
     Disc disc(image);
     const auto target_entry = disc.verified_executable();
     std::filesystem::create_directories(output);
-    std::ofstream index(output / "disc-index.tsv", std::ios::binary);
-    if (!index) throw std::runtime_error("Cannot create disc inventory");
+    std::ostringstream index;
     index << "path\tsector\tbytes\tsha256\n";
     std::vector<std::string> directories{""};
     std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> extensions;
@@ -45,17 +44,24 @@ std::string prepare_disc(const std::filesystem::path& image,
                         throw std::runtime_error("Existing extracted file differs from disc: " + path);
                     ++reused;
                 } else {
-                    disc.extract(entry, destination);
-                    File extracted_file(destination);
-                    if (hash(extracted_file, 0, extracted_file.size()) != digest)
+                    // Publish only verified files, so an interrupted run can be repeated.
+                    auto partial = destination;
+                    partial += ".partial";
+                    std::filesystem::remove(partial);
+                    disc.extract(entry, partial);
+                    bool matches;
+                    {File extracted_file(partial);matches = hash(extracted_file, 0, extracted_file.size()) == digest;}
+                    if (!matches) {
+                        std::filesystem::remove(partial);
                         throw std::runtime_error("Extracted file hash mismatch: " + path);
+                    }
+                    std::filesystem::rename(partial, destination);
                     ++extracted;
                 }
             }
         }
     }
-    index.close();
-    if (!index) throw std::runtime_error("Disc inventory write failed");
+    write_text(output / "disc-index.tsv", index.str(), true);
     Xbe executable(output / "default.xbe");
     if (!executable.supported()) throw std::runtime_error("Disc executable differs from supported target");
     File source(image);

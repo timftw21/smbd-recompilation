@@ -8,6 +8,9 @@
 #include <openssl/evp.h>
 #include <codecvt>
 #include <locale>
+#include <cerrno>
+#include <cstdio>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 #include <algorithm>
@@ -87,6 +90,18 @@ std::wstring wide(std::string_view text) {
 #else
     return std::wstring_convert<std::codecvt_utf8<wchar_t>>{}.from_bytes(text.data(),text.data()+text.size());
 #endif
+}
+std::string error_text(const std::exception& error) {
+    std::string text=error.what();
+#ifdef _WIN32
+    const auto size=static_cast<int>(std::min<std::size_t>(text.size(),INT_MAX));
+    if(size && !MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.data(),size,nullptr,0)) {
+        std::wstring native(static_cast<std::size_t>(std::max(0,MultiByteToWideChar(CP_ACP,0,text.data(),size,nullptr,0))),0);
+        MultiByteToWideChar(CP_ACP,0,text.data(),size,native.data(),static_cast<int>(native.size()));
+        text=utf8(std::wstring_view(native));
+    }
+#endif
+    return text;
 }
 std::string path_text(const std::filesystem::path& path) {
     const auto text=path.u8string();return {reinterpret_cast<const char*>(text.data()),text.size()};
@@ -247,10 +262,15 @@ void write_text(const std::filesystem::path& output, std::string_view text, bool
         }
     }
     if (!output.parent_path().empty()) std::filesystem::create_directories(output.parent_path());
-    auto temporary = output;
-    temporary += ".tmp";
-    std::ofstream stream(temporary, std::ios::binary | std::ios::out | std::ios::noreplace);
-    if (!stream) throw std::runtime_error("Cannot create temporary output file");
+    // A killed process can leave its temporary behind. Keep it and use another name.
+    std::filesystem::path temporary;
+    std::ofstream stream;
+    for (unsigned attempt = 0; attempt < 64 && !stream.is_open(); ++attempt) {
+        temporary = output;
+        temporary += attempt ? "." + std::to_string(attempt) + ".tmp" : ".tmp";
+        stream.open(temporary, std::ios::binary | std::ios::out | std::ios::noreplace);
+    }
+    if (!stream.is_open()) throw std::runtime_error("Cannot create temporary output file");
     try {
         stream.write(text.data(), static_cast<std::streamsize>(text.size()));
         stream.close();
@@ -261,8 +281,12 @@ void write_text(const std::filesystem::path& output, std::string_view text, bool
 #else
         if(replace) std::filesystem::rename(temporary,output);
         else {
-            if(::link(temporary.c_str(),output.c_str())) throw std::runtime_error("Cannot publish output; destination may already exist");
-            std::filesystem::remove(temporary);
+            // FAT and exFAT have no hard links; some other filesystems lack this rename flag.
+            if(::renameat2(AT_FDCWD,temporary.c_str(),AT_FDCWD,output.c_str(),RENAME_NOREPLACE)) {
+                if((errno!=EINVAL && errno!=ENOSYS && errno!=EOPNOTSUPP) || ::link(temporary.c_str(),output.c_str()))
+                    throw std::runtime_error(std::string("Cannot publish output: ")+std::strerror(errno));
+                std::filesystem::remove(temporary);
+            }
         }
 #endif
     } catch (...) {

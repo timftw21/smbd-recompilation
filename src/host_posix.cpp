@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/xattr.h>
+#include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -189,7 +190,16 @@ BOOL SetFileInformationByHandle(HANDLE file,FILE_INFO_BY_HANDLE_CLASS kind,void*
     }
     if(kind==FileDispositionInfo) {
         if(!(item.access&(DELETE|GENERIC_ALL))) {last_error=ERROR_ACCESS_DENIED;return FALSE;}
-        item.delete_on_close=static_cast<FILE_DISPOSITION_INFO*>(data)->DeleteFile;return TRUE;
+        const bool remove=static_cast<FILE_DISPOSITION_INFO*>(data)->DeleteFile;
+        if(remove) {
+            // Report these when the request is made, before the closing unlink.
+            struct stat status{};if(fstat(item.fd,&status)) return failed();
+            if(!(status.st_mode&0222)) {last_error=ERROR_ACCESS_DENIED;return FALSE;}
+            std::error_code error;
+            if(S_ISDIR(status.st_mode) && !std::filesystem::is_empty(item.path,error))
+                return error?failed(error.value()):failed(ENOTEMPTY);
+        }
+        item.delete_on_close=remove;return TRUE;
     }
     auto& value=*static_cast<FILE_BASIC_INFO*>(data);
     // futimens cannot set the FATX creation timestamp. Keep it across reopening.
@@ -216,11 +226,20 @@ BOOL transfer(HANDLE file,void* buffer,DWORD count,DWORD* transferred,OVERLAPPED
     if(overlap) {
         auto& io=overlap->io;io={};io.aio_fildes=handle(file).fd;io.aio_buf=buffer;io.aio_nbytes=count;
         io.aio_offset=(std::uint64_t(overlap->OffsetHigh)<<32)|overlap->Offset;io.aio_sigevent.sigev_notify=SIGEV_NONE;
+        io.aio_lio_opcode=write?LIO_WRITE:LIO_READ;
         if((write?aio_write(&io):aio_read(&io))) return failed();
         overlap->submitted=true;last_error=ERROR_IO_PENDING;return FALSE;
     }
-    ssize_t result;do {result=write ? ::write(handle(file).fd,buffer,count) : ::read(handle(file).fd,buffer,count);} while(result<0 && errno==EINTR);
-    if(result<0) return failed();if(transferred) *transferred=DWORD(result);return TRUE;
+    // A full disk can shorten a write. Continue so the error reaches the guest.
+    DWORD done=0;
+    do {
+        auto* cursor=static_cast<std::byte*>(buffer)+done;
+        const auto result=write ? ::write(handle(file).fd,cursor,count-done) : ::read(handle(file).fd,cursor,count-done);
+        if(result<0) {if(errno==EINTR) continue;return failed();}
+        if(!result) break;
+        done+=DWORD(result);
+    } while(done<count);
+    if(transferred) *transferred=done;return TRUE;
 }
 }
 BOOL ReadFile(HANDLE file,void* buffer,DWORD count,DWORD* transferred,OVERLAPPED* overlap) {return transfer(file,buffer,count,transferred,overlap,false);}
@@ -233,7 +252,9 @@ BOOL GetOverlappedResult(HANDLE,OVERLAPPED* overlap,DWORD* transferred,BOOL wait
         const aiocb* list[]={&overlap->io};if(aio_suspend(list,1,nullptr) && errno!=EINTR) return failed();
     }
     const auto result=aio_return(&overlap->io);overlap->submitted=false;
-    if(error) return failed(error);if(result<0) return failed();*transferred=DWORD(result);return TRUE;
+    if(error) return failed(error);if(result<0) return failed();
+    if(overlap->io.aio_lio_opcode==LIO_WRITE && std::size_t(result)<overlap->io.aio_nbytes) return failed(ENOSPC);
+    *transferred=DWORD(result);return TRUE;
 }
 BOOL CancelIoEx(HANDLE file,OVERLAPPED* overlap) {
     if(!overlap->submitted) {last_error=ERROR_NOT_FOUND;return FALSE;}
@@ -293,6 +314,11 @@ std::filesystem::path executable_path() {
 }
 void random_bytes(void* output,std::size_t size) {
     if(size>INT_MAX || RAND_bytes(static_cast<unsigned char*>(output),static_cast<int>(size))!=1) throw std::runtime_error("Native random source failed");
+}
+std::int32_t local_time_bias() {
+    tzset();
+    const auto now=time(nullptr);tm local{};
+    return localtime_r(&now,&local)?static_cast<std::int32_t>(-local.tm_gmtoff/60):0;
 }
 std::uint32_t ethernet_status() {
     for(const auto& entry:std::filesystem::directory_iterator("/sys/class/net")) {

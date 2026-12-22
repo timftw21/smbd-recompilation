@@ -90,8 +90,9 @@ void Input::refresh() {
         if(std::ranges::any_of(devices_,[&](auto device){return device && SDL_GetGamepadID(device)==ids[i];})) continue;
         const auto slot=std::ranges::find(devices_,nullptr);
         if(slot==devices_.end()) break;
+        // A device can disconnect or refuse to start while it opens. Play on without it.
         *slot=SDL_OpenGamepad(ids[i]);
-        if(!*slot) {SDL_free(ids);throw std::runtime_error(SDL_GetError());}
+        if(!*slot) SDL_LogWarn(SDL_LOG_CATEGORY_INPUT,"Cannot open controller: %s",SDL_GetError());
     }
     SDL_free(ids);
 }
@@ -126,7 +127,20 @@ void Input::update() {
         if(port==0 && keyboard_ && !capture_keyboard_) {
             apply_keyboard(next,bindings_,{keys,static_cast<std::size_t>(key_count)});
         }
-        if(capture_all_) {next={};next.packet=states_[port].packet;}
+        // A control still held when settings close must be released before the
+        // game sees it. 30 is the Xbox analog-button press threshold.
+        auto& held=held_[port];
+        if(capture_all_) {
+            held={next.buttons,0};
+            for(unsigned i=0;i<8;++i) if(next.analog[i]>30) held.analog|=1U<<i;
+            next={};next.packet=states_[port].packet;
+        } else {
+            held.buttons&=next.buttons;next.buttons&=~held.buttons;
+            for(unsigned i=0;i<8;++i) if(held.analog&(1U<<i)) {
+                if(next.analog[i]>30) next.analog[i]=0;
+                else held.analog&=~(1U<<i);
+            }
+        }
         if(next!=states_[port]) ++next.packet;
         states_[port]=next;
     }
@@ -206,6 +220,13 @@ std::string check_input() {
     auto bindings=default_bindings();bindings[8].gamepad=SDL_GAMEPAD_BUTTON_NORTH+1;input.bindings(bindings);
     expect(sample().analog[0]==0,"old controller binding released");
     device.button(SDL_GAMEPAD_BUTTON_NORTH,true);expect(sample().analog[0]==255,"controller button remapping");
+    device.button(SDL_GAMEPAD_BUTTON_START,true);input.capture(true);
+    expect(sample().analog[0]==0 && input.state(0).buttons==0,"settings capture hides controls");
+    input.capture(false);expect(sample().analog[0]==0 && input.state(0).buttons==0,"held controls stay hidden after settings close");
+    device.button(SDL_GAMEPAD_BUTTON_NORTH,false);device.button(SDL_GAMEPAD_BUTTON_START,false);sample();
+    device.button(SDL_GAMEPAD_BUTTON_NORTH,true);device.button(SDL_GAMEPAD_BUTTON_START,true);
+    expect(sample().analog[0]==255 && input.state(0).buttons==16,"released controls work again");
+    device.button(SDL_GAMEPAD_BUTTON_START,false);
     device.button(SDL_GAMEPAD_BUTTON_NORTH,false);device.button(SDL_GAMEPAD_BUTTON_SOUTH,false);
     bindings[17].gamepad=pad_axis_binding(SDL_GAMEPAD_AXIS_RIGHTX,false);input.bindings(bindings);
     device.axis(SDL_GAMEPAD_AXIS_RIGHTX,-24576);expect(sample().axes[0]==24576,"controller axis remapping");

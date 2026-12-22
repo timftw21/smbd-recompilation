@@ -67,6 +67,10 @@ std::string check_timing() {
     require(pending==120);display.skip_missed(late);require(display.next()>late);
     require(display.due(0,late));display.advance(late);require(display.next()==late);
     require(display.due(360,late));display.advance(late);require(!display.due(360,late));
+    FrameClock stalled;stalled.due(60,start);stalled.advance(start);stalled.limit_backlog(start+milliseconds(50));
+    require(stalled.next()==start+nanoseconds(16666666));
+    stalled.limit_backlog(late);pending=0;while(stalled.due(60,late)) {++pending;stalled.advance(late);}
+    require(pending==FrameClock::backlog_ticks+1);
     game={};require(game.due(60,late));game.advance(late);require(game.next()>late);
     FrameClock fractional;fractional.due(144,start);
     for(unsigned i=0;i<144000;++i) fractional.advance(start);
@@ -445,6 +449,7 @@ int tool_main(int argc, char** argv) {
                     throw std::runtime_error("Native output cannot replace a batch input");
             if (!report_path.empty()) {
                 if (report_path.extension() != ".json") throw std::runtime_error("Batch report must be a .json file");
+                if (!replace && std::filesystem::exists(report_path)) throw std::runtime_error("Batch report already exists; use --replace explicitly");
                 auto protected_paths=outputs; protected_paths.emplace_back(paths[2]); protected_paths.emplace_back(paths[3]);
                 for (const auto& input : protected_paths)
                     if (std::filesystem::absolute(report_path).lexically_normal() == std::filesystem::absolute(input).lexically_normal() ||
@@ -506,11 +511,12 @@ int tool_main(int argc, char** argv) {
         }
         const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
         output.pop_back();
-        std::cout << output << ",\"elapsed_ms\":" << elapsed << "}\n";
+        std::cout << output << ",\"elapsed_ms\":" << elapsed << "}\n" << std::flush;
+        if (!std::cout) {std::cerr << "Cannot write the report to standard output\n";return 1;}
         return result;
     } catch (const std::exception& error) {
-        smbd::diagnostic_record("{\"type\":\"error\",\"message\":"+smbd::json(error.what())+'}');
-        std::cout << "{\"error\":" << smbd::json(error.what()) << "}\n";
+        smbd::diagnostic_record("{\"type\":\"error\",\"message\":"+smbd::json(smbd::error_text(error))+'}');
+        std::cout << "{\"error\":" << smbd::json(smbd::error_text(error)) << "}\n";
         return 1;
     }
 }

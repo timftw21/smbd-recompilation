@@ -180,6 +180,7 @@ float4 main(P p):SV_Target {
 }
 ID3DBlob* shader_blob(ShaderKind kind) {return new ShaderBlob(shader_binary(kind).bytes);}
 const char* shader_profile(ShaderKind kind) {
+    if(kind==ShaderKind::wide_line) return "gs_5_0";
     if(kind==ShaderKind::launch || (kind>=ShaderKind::interface_classify && kind<=ShaderKind::interface_filter)) return "cs_5_0";
     if(kind==ShaderKind::clear_pixel || kind==ShaderKind::display_pixel || kind==ShaderKind::gui_pixel ||
        (kind>=ShaderKind::combiner0 && kind<=ShaderKind::combiner8) ||
@@ -233,6 +234,30 @@ struct V {float4 p:POSITION;float4 c:COLOR0;float4 s:COLOR1;
 struct P {float4 p:SV_Position;float4 c:COLOR0;float4 s:COLOR1;
  float4 t0:TEXCOORD0;float4 t1:TEXCOORD1;float4 t2:TEXCOORD2;float4 t3:TEXCOORD3;float fog:TEXCOORD4;};
 P main(V v) {P p;p.p=v.p;p.c=v.c;p.s=v.s;p.t0=v.t0;p.t1=v.t1;p.t2=v.t2;p.t3=v.t3;p.fog=v.fog;return p;})";
+    // Direct3D 11 lines are always one pixel wide. Repeat each line across its
+    // minor axis, as the Xbox GPU does for SET_LINE_WIDTH. The size holds half
+    // the target width and height, then half the line width, in pixels.
+    case ShaderKind::wide_line:return R"(
+cbuffer Line:register(b0){float4 size;}
+struct P {float4 p:SV_Position;float4 c:COLOR0;float4 s:COLOR1;
+ float4 t0:TEXCOORD0;float4 t1:TEXCOORD1;float4 t2:TEXCOORD2;float4 t3:TEXCOORD3;float fog:TEXCOORD4;};
+P between(P a,P b,float t) {
+ P r;r.p=lerp(a.p,b.p,t);r.c=lerp(a.c,b.c,t);r.s=lerp(a.s,b.s,t);
+ r.t0=lerp(a.t0,b.t0,t);r.t1=lerp(a.t1,b.t1,t);r.t2=lerp(a.t2,b.t2,t);r.t3=lerp(a.t3,b.t3,t);r.fog=lerp(a.fog,b.fog,t);return r;
+}
+[maxvertexcount(4)]
+void main(line P ends[2],inout TriangleStream<P> output) {
+ const float front=0.0001;P a=ends[0],b=ends[1];
+ if(a.p.w<front && b.p.w<front) return;
+ if(a.p.w<front) a=between(a,b,(front-a.p.w)/(b.p.w-a.p.w));
+ else if(b.p.w<front) b=between(b,a,(front-b.p.w)/(a.p.w-b.p.w));
+ const float2 direction=abs((b.p.xy/b.p.w-a.p.xy/a.p.w)*size.xy);
+ const float2 offset=(direction.x>=direction.y?float2(0,size.z):float2(size.z,0))/size.xy;
+ P v=a;v.p.xy=a.p.xy+offset*a.p.w;output.Append(v);
+ v.p.xy=a.p.xy-offset*a.p.w;output.Append(v);
+ v=b;v.p.xy=b.p.xy+offset*b.p.w;output.Append(v);
+ v.p.xy=b.p.xy-offset*b.p.w;output.Append(v);
+})";
     case ShaderKind::clear_vertex:return R"(
 cbuffer C:register(b0){float4 rgba;float4 parameters;}
 float4 main(uint id:SV_VertexID):SV_Position {float2 p=float2((id<<1)&2,id&2);return float4(p*float2(2,-2)+float2(-1,1),parameters.x,1);})";

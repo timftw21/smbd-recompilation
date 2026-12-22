@@ -19,7 +19,10 @@ SND_SE01_RUN03  0x54    274   118    17584  clatter, tapering to silence at
 
 All 183 allse.acx entries carry a whole-file ADX loop and every allse.scp
 line uses playback mode 0, so neither file says which effects loop. The ADX
-data above decodes bit-identically to an independent ADX decoder. The
+data above was first matched against an ADX decoder that uses the stored
+block scale directly. The game's own decoder masks it with 1FFF and adds one
+(2D9432, 2D943E), as vgmstream does. The native decoder does the same since
+2026-12-21. The difference was 12, 261 and 248 RMS for RUN01..03. The
 GameCube dumps of RUN01..03 (GMBE8P-AudioManager misc_sfx.rpp) have the same
 full lengths, 0.145, 0.288 and 0.399 s. Looped whole with the decoder's
 history carried across the seam, each joins continuously: the step from the

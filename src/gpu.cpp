@@ -67,6 +67,8 @@ RenderState gpu_render_state(std::span<const std::uint32_t,2048> registers,std::
     s.cull_face=reg(0x39C);s.color_mask=reg(0x358);s.stencil_test=reg(0x32C)!=0;
     s.stencil_write_mask=reg(0x360)&255;s.stencil_function=reg(0x364);s.stencil_reference=reg(0x368)&255;s.stencil_read_mask=reg(0x36C)&255;
     s.stencil_fail=reg(0x370);s.stencil_depth_fail=reg(0x374);s.stencil_pass=reg(0x378);
+    // SET_LINE_WIDTH has three fractional bits (SDK setter 31B850).
+    if(const auto width=reg(0x380)&0x1FF) s.line_width=float(width)/8;
     s.polygon_offset=reg(0x338)!=0;s.polygon_offset_scale=real(reg(0x384));s.polygon_offset_bias=real(reg(0x388));
     s.fog_enable=reg(0x2A4)!=0;const auto fog_color=reg(0x2A8);
     s.fog_color=(fog_color&0xFF00FF00U)|((fog_color&255)<<16)|((fog_color>>16)&255);s.fog_mode=reg(0x29C);
@@ -82,7 +84,9 @@ RenderState gpu_render_state(std::span<const std::uint32_t,2048> registers,std::
         s.texture_modes[i]=(reg(0x1E70)>>(i*5))&31;
         if(s.texture_modes[i]==6) {
             auto& matrix=s.bump_matrices[i];
-            for(unsigned n=0;n<4;++n) matrix[n]=real(reg(method+0x28+n*4));
+            // M00, M01, M11, M10: the game's setter 204A0 and the GPU swap the last pair.
+            constexpr unsigned order[]={0x28,0x2C,0x34,0x30};
+            for(unsigned n=0;n<4;++n) matrix[n]=real(reg(method+order[n]));
             const auto format=(reg(method+4)>>8)&255;
             if(format==0x11 || format==0x12 || format==0x1E) {
                 const auto image=reg(method+0x1C),width=image>>16,height=image&65535;
@@ -141,7 +145,7 @@ struct Gpu::Impl {
     ProgramVertex current{};
     std::uint32_t program_load=0,constant_load=0,primitive=0,target=0,prepared_program=0;
     std::uint32_t array_first=0,array_count=0,array_command=0,array_callsite=0;
-    std::vector<std::uint32_t> indices,inline_words;
+    std::vector<std::uint32_t> indices,inline_words,immediate_words;
     struct Draw {
         RenderState state;const VertexConstants* constants=nullptr;ProgramView view;ProgramVertex current;
         std::array<VertexStream,16> streams{};
@@ -164,8 +168,11 @@ struct Gpu::Impl {
     // Frontend quads awaiting their inline draw, by vertex-byte identity. The
     // oldest retire first; an unmatched draw keeps unclamped sampling.
     static constexpr std::size_t sample_bound_limit=4096;
-    std::unordered_map<std::uint64_t,InterfaceSampleBounds> sample_bounds;
-    std::deque<std::uint64_t> sample_bound_order;
+    // A repeated registration renews its entry; older queue records for it expire unused.
+    struct SampleBound {InterfaceSampleBounds bounds;std::uint64_t renewed=0;};
+    std::unordered_map<std::uint64_t,SampleBound> sample_bounds;
+    std::deque<std::pair<std::uint64_t,std::uint64_t>> sample_bound_order;
+    std::uint64_t sample_bound_count=0;
     // A texture rectangle that is a regular atlas cell without its first texel
     // line: the far edge on a cell boundary, the near (leading) edge one texel
     // past the previous one. The lives, speed and timer digits use such UVs
@@ -189,7 +196,7 @@ struct Gpu::Impl {
         for(std::size_t quad=0;quad<quads;++quad) {
             const auto found=sample_bounds.find(interface_quad_identity(bytes.subspan(quad*size,size)));
             if(found==sample_bounds.end()) return;
-            const auto& bounds=found->second;each[quad]=&bounds;
+            const auto& bounds=found->second.bounds;each[quad]=&bounds;
             if(!quad) {common=bounds;continue;}
             if(bounds.mask!=common.mask || bounds.sets!=common.sets) return;
             // Sub-pixel copies sample slightly different ranges; allow every
@@ -668,6 +675,22 @@ struct Gpu::Impl {
         draw.constants=&snapshot_constants();
         if(++draw_count==draws.size()) flush();
     }
+    // Writing the position between Begin and End submits one vertex with every
+    // current attribute. The game's fatal error text is drawn this way.
+    void immediate_vertex() {
+        if(!primitive) return;
+        if(immediate_words.size()>=std::size_t(max_elements)*64) throw std::runtime_error("NV097 immediate draw exceeds its bound");
+        for(const auto& attribute:current.attributes) for(const auto value:attribute) immediate_words.push_back(std::bit_cast<std::uint32_t>(value));
+    }
+    void draw_immediate() {
+        if(!indices.empty() || !inline_words.empty()) throw std::runtime_error("NV097 immediate vertices are mixed with another vertex source");
+        const auto formats=std::span(registers[0]).subspan(0x1760/4,16);
+        std::array<std::uint32_t,16> saved;std::ranges::copy(formats,saved.begin());
+        std::ranges::fill(formats,0x42U); // Four floats per attribute.
+        const auto count=static_cast<std::uint32_t>(immediate_words.size()/64);inline_words.swap(immediate_words);
+        draw(0,count,{},true);
+        std::ranges::copy(saved,formats.begin());inline_words.clear();immediate_words.clear();
+    }
     void blit(const std::array<std::uint32_t,2048>& state,std::uint32_t size) {
         const auto handle=state[0x19C/4];
         if(!object_classes.contains(handle) || object_classes.at(handle)!=0x62)
@@ -708,6 +731,7 @@ struct Gpu::Impl {
             const auto w=dx+width,h=dy+height;
             to=targets.emplace(key,Surface{renderer.create_target(w,h,color,SurfaceDepth::none,UINT32_MAX,!capture.pending),w,h}).first;
             write_color(key,to->second,0,0,w,h);
+            texture_bindings={}; // A stage may still hold this address's old RAM texture.
         } else if(dx+width>to->second.width || dy+height>to->second.height)
             grow_color(to->first,to->second,std::max(dx+width,to->second.width),std::max(dy+height,to->second.height));
         renderer.copy_region(to->second.identifier,from->second.identifier,sx,sy,dx,dy,width,height);
@@ -799,8 +823,9 @@ struct Gpu::Impl {
         if(subchannel!=0) throw std::runtime_error("Native 3D commands require the SDK's channel zero");
         if(method==0x100 && !data) return;
         if(method==0x17FC) {
-            if(data) {if(primitive) throw std::runtime_error("Nested NV097 begin/end");primitive=data;indices.clear();inline_words.clear();}
+            if(data) {if(primitive) throw std::runtime_error("Nested NV097 begin/end");primitive=data;indices.clear();inline_words.clear();immediate_words.clear();}
             else {
+                if(!immediate_words.empty()) draw_immediate();
                 if(!inline_words.empty()) {
                     if(!indices.empty()) throw std::runtime_error("NV097 inline arrays and elements are mixed");
                     unsigned stride=0;
@@ -831,18 +856,32 @@ struct Gpu::Impl {
             if(inline_words.size()>=max_inline_words) throw std::runtime_error("NV097 inline draw exceeds its bound");
             inline_words.push_back(data);
         }
-        else if(method>=0x1880 && method<=0x18FC) {
+        else if(method>=0x1500 && method<=0x1508) {
+            current.attributes[0][(method-0x1500)/4]=real(data);
+            if(method==0x1508) {current.attributes[0][3]=1;immediate_vertex();}
+        } else if(method>=0x1518 && method<=0x1524) {
+            current.attributes[0][(method-0x1518)/4]=real(data);
+            if(method==0x1524) immediate_vertex();
+        } else if(method>=0x1880 && method<=0x18FC) {
             const auto attribute=(method-0x1880)/8,lane=((method-0x1880)/4)%2;
             if(!lane) current.attributes[attribute]={real(data),0,0,1};else current.attributes[attribute][1]=real(data);
-        } else if(method>=0x1900 && method<=0x193C) current.attributes[(method-0x1900)/4]={
-            float(static_cast<std::int16_t>(data)),float(static_cast<std::int16_t>(data>>16)),0,1};
-        else if(method>=0x1940 && method<=0x197C) current.attributes[(method-0x1940)/4]={
-            float(data&255)/255,float((data>>8)&255)/255,float((data>>16)&255)/255,float(data>>24)/255};
-        else if(method>=0x1980 && method<=0x19FC) {
+            if(method==0x1884) immediate_vertex();
+        } else if(method>=0x1900 && method<=0x193C) {
+            current.attributes[(method-0x1900)/4]={float(static_cast<std::int16_t>(data)),float(static_cast<std::int16_t>(data>>16)),0,1};
+            if(method==0x1900) immediate_vertex();
+        } else if(method>=0x1940 && method<=0x197C) {
+            current.attributes[(method-0x1940)/4]={
+                float(data&255)/255,float((data>>8)&255)/255,float((data>>16)&255)/255,float(data>>24)/255};
+            if(method==0x1940) immediate_vertex();
+        } else if(method>=0x1980 && method<=0x19FC) {
             const auto attribute=(method-0x1980)/8,lane=((method-0x1980)/4)%2*2;
             current.attributes[attribute][lane]=float(static_cast<std::int16_t>(data));
             current.attributes[attribute][lane+1]=float(static_cast<std::int16_t>(data>>16));
-        } else if(method>=0x1A00 && method<=0x1AFC) current.attributes[(method-0x1A00)/16][((method-0x1A00)/4)%4]=real(data);
+            if(method==0x1984) immediate_vertex();
+        } else if(method>=0x1A00 && method<=0x1AFC) {
+            current.attributes[(method-0x1A00)/16][((method-0x1A00)/4)%4]=real(data);
+            if(method==0x1A0C) immediate_vertex();
+        }
         else if(method>=0x440 && method<=0x47C) write_constant(4+(method-0x440)/16,((method-0x440)/4)%4,data);
         else if(method>=0x480 && method<=0x57C) {
             const auto index=(method-0x480)/4;write_constant(8+(index/16)*8+(index%16)/4,index%4,data);
@@ -916,10 +955,13 @@ void Gpu::interface_texture(std::uint32_t address) {
 }
 void Gpu::interface_bounds(std::uint64_t quad,const InterfaceSampleBounds& bounds) {
     auto& g=*impl_;
-    const auto [item,added]=g.sample_bounds.insert_or_assign(quad,bounds);
-    if(!added) return;
-    g.sample_bound_order.push_back(quad);
-    if(g.sample_bound_order.size()>Impl::sample_bound_limit) {g.sample_bounds.erase(g.sample_bound_order.front());g.sample_bound_order.pop_front();}
+    const auto renewed=++g.sample_bound_count;
+    g.sample_bounds.insert_or_assign(quad,Impl::SampleBound{bounds,renewed});
+    g.sample_bound_order.emplace_back(quad,renewed);
+    if(g.sample_bound_order.size()>Impl::sample_bound_limit) {
+        const auto [oldest,registered]=g.sample_bound_order.front();g.sample_bound_order.pop_front();
+        if(const auto found=g.sample_bounds.find(oldest);found!=g.sample_bounds.end() && found->second.renewed==registered) g.sample_bounds.erase(found);
+    }
 }
 void Gpu::invalidate_memory(std::uint32_t address,std::uint32_t size) {
     if(!size) return;
@@ -1139,7 +1181,7 @@ std::string Gpu::check_image_blit(const std::filesystem::path& directory,bool wa
         reg(0x210)=0x6000;reg(0x214)=0x9000;g.select_target();
         compare("3D depth view shares the blit color image",g.target,12,12);
         save_png(renderer.read_target(g.target),directory/(rgb565?"rgb565.png":"argb8.png"));
-        gpu.wait();cases.emplace_back((rgb565?"RGB565: ":"ARGB8: ")+std::string("D3D11 validation"),renderer.errors().empty());
+        gpu.wait();if(Renderer::debug_layer_available) cases.emplace_back((rgb565?"RGB565: ":"ARGB8: ")+std::string("D3D11 validation"),renderer.errors().empty());
     }
     std::string records;bool passed=true;
     for(const auto& [name,value]:cases) {if(!records.empty()) records+=',';records+="{\"name\":"+json(name)+",\"passed\":"+(value?"true":"false")+'}';passed&=value;}
@@ -1178,7 +1220,8 @@ std::string Gpu::check_bump_mapping() {
         reg(0x288)=8+stage;reg(0x28C)=(24+stage)<<8;
         const auto method=0x1B00+stage*0x40;
         reg(method+4)=(linear?0x12U:6U)<<8;reg(method+0x1C)=(8U<<16)|8U;
-        for(unsigned n=0;n<4;++n) reg(method+0x28+n*4)=std::bit_cast<std::uint32_t>(matrix[n]*(linear?8:1));
+        constexpr unsigned order[]={0x28,0x2C,0x34,0x30}; // Hardware order of M00, M01, M10, M11.
+        for(unsigned n=0;n<4;++n) reg(method+order[n])=std::bit_cast<std::uint32_t>(matrix[n]*(linear?8:1));
         auto state=gpu_render_state(registers,8);state.textures[previous]=input;state.textures[stage]=texture;
         sample(name,state,enabled?grid[y*8+x]&0xFFFFFFU:0);
     };
@@ -1259,9 +1302,64 @@ std::string Gpu::check_texture_cache() {
             }
             expect(std::format("{} {} clip windows count each covered pixel once",exclude?"exclusive":"inclusive",overlap?"overlapping":"disjoint"),matches);
         }
+        reg(0x2B4)=0;windows(0x2C0,7U<<16,7U<<16);windows(0x2E0,7U<<16,7U<<16);
+        for(unsigned width:{8U,16U,24U}) for(bool vertical:{false,true}) {
+            reg(0x380)=width;reg(0x308)=1;reg(0x39C)=0x405; // Culling never applies to lines.
+            const auto state=gpu_render_state(g.registers[0],2);
+            std::array<Vertex,2> ends{};const float at=width==16?0:-0.125f; // Row edge 4, or the centre of row 4.
+            for(unsigned i=0;i<2;++i) {
+                const float along=i?1.5f:-1.5f;
+                ends[i].position=vertical?Float4{-at,along,0,1}:Float4{along,at,0,1};ends[i].color={0.25f,0,0,1};
+            }
+            renderer.prepare(state);renderer.begin();renderer.draw(state,ends);renderer.end();
+            const auto image=renderer.readback();bool matches=true;
+            for(unsigned y=0;y<8;++y) for(unsigned x=0;x<8;++x) {
+                const int across=int(vertical?x:y);
+                const bool inside=width==8?across==4:width==16?across==3 || across==4:across>=3 && across<=5;
+                matches&=std::to_integer<unsigned>(image.rgba[(y*8+x)*4])==(inside?64:0);
+            }
+            expect(std::format("{} line covers {} pixels",vertical?"vertical":"horizontal",width/8),matches);
+        }
+        reg(0x308)=0;
+        windows(0x2E0,(3U<<16)|1,(6U<<16)|2);
         g.method(0,0x2C0,0);
         expect("earlier window write replaces later slots",reg(0x2C4)==0 && reg(0x2DC)==0 && reg(0x2FC)==((6U<<16)|2));
         g.registers[0]=saved;
+    }
+    {
+        // The SDK passthrough program at 3292E0 outputs v0*c0+c1 and the color v3.
+        // A separate device keeps this target out of the texture slot counts below.
+        const auto programs=static_vertex_shaders();
+        const auto passthrough=std::ranges::find_if(programs,[](const StaticVertex& shader) {
+            const auto& tokens=shader.program.tokens;
+            return !shader.launch && tokens[0][1]==0x0020001B && tokens[1][1]==0x0420061B && tokens[2][1]==0x0400001B;
+        });
+        expect("SDK passthrough program is available",passthrough!=programs.end());
+        if(passthrough!=programs.end()) {
+            Renderer screen(8,8,false,Renderer::debug_layer_available);
+            Gpu device(screen,memory,0,profile);auto& d=*device.impl_;d.method(0,0,0xD);
+            const auto set=[&](unsigned method,std::uint32_t value) {d.registers[0][method/4]=value;};
+            set(0x200,8U<<16);set(0x204,8U<<16);set(0x208,0x128);set(0x20C,32|(32U<<16));set(0x210,0x6000);set(0x214,0x7000);
+            set(0x288,4);set(0x28C,0x1400);set(0x344,1);set(0x350,0x8006);set(0x358,0x01010101);
+            set(0x2C0,7U<<16);set(0x2E0,7U<<16);
+            set(0x354,0x201);set(0x364,0x207);set(0x370,0x1E00);set(0x374,0x1E00);set(0x378,0x1E00);set(0x1E94,2);
+            for(unsigned i=0;i<4;++i) {set(0x1B08+i*0x40,0x030303);set(0x1B14+i*0x40,0x01010000);}
+            d.program=passthrough->program;d.prepared_program=0;
+            d.constants[0]={1,1,1,1};d.constants[1]={};d.constants[58]={4,-4,1,0};d.constants_written(0,2);d.constants_written(58,1);
+            const auto packet=[&](unsigned method,Float4 values) {
+                memory.store<std::uint32_t>(0x1000,(4U<<18)|method);
+                for(unsigned i=0;i<4;++i) memory.store<std::uint32_t>(0x1004+i*4,std::bit_cast<std::uint32_t>(values[i]));
+                device.submit(0x1000,0x1014);
+            };
+            d.method(0,0x17FC,8);packet(0x1A30,{0.25f,0,0,1});
+            for(const auto& corner:{Float4{2,1,0,1},Float4{6,1,0,1},Float4{6,7,0,1},Float4{2,7,0,1}}) packet(0x1518,corner);
+            bool matches=d.immediate_words.size()==4*64;
+            d.method(0,0x17FC,0);d.flush();
+            const auto image=screen.read_target(d.target);
+            for(unsigned y=0;y<8;++y) for(unsigned x=0;x<8;++x)
+                matches&=std::to_integer<unsigned>(image.rgba[(y*8+x)*4])==(x>=2 && x<6 && y>=1 && y<7?64U:0U);
+            expect("immediate vertices draw at End",matches && d.immediate_words.empty() && !d.registers[0][0x1760/4] && screen.errors().empty());
+        }
     }
     const auto sample=[&](std::uint32_t id,bool border=false) {
         RenderState state;state.primitive=8;state.texture_modes[0]=1;state.textures[0]=id;state.final_inputs={8,0x1800};
@@ -1467,7 +1565,7 @@ std::string Gpu::check_texture_cache() {
         cube_matches&=actual==((colors[face]^(mip?0x00FFFFFFU:0))&0x00FFFFFFU);
     }
     expect("all cubemap faces and mips preserve Xbox 128-byte face alignment",cube_matches);
-    const auto errors=renderer.errors();expect("D3D11 validation clean",errors.empty());
+    const auto errors=renderer.errors();if(Renderer::debug_layer_available) expect("D3D11 validation clean",errors.empty());
     const bool passed=std::ranges::all_of(cases,[](const auto& item) {return item.second;});
     std::ostringstream output;output<<std::format("{{\"format\":\"smbd-texture-cache-v1\",\"adapter\":{},\"passed\":{},\"reload_cycles\":64,\"resident_texture_bytes\":{},\"cases\":[",
         json(renderer.adapter()),passed,renderer.stats().texture_bytes);

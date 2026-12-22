@@ -1295,6 +1295,15 @@ void write_port(Cpu& cpu,std::uint16_t port,unsigned width,std::uint32_t value) 
     HostFloatingScope host(cpu.floating);
     cpu.kernel->write_port(cpu.kernel->context,port,width,value);
 }
+void debug_print(Cpu& cpu,Memory& memory,std::uint32_t resume) {
+    if(cpu.registers[eax]!=1 || !cpu.kernel || !cpu.kernel->debug_print) throw GuestTrap(0x2D,cpu.eip,resume);
+    HostFloatingScope host(cpu.floating);
+    const auto descriptor=cpu.registers[ecx];
+    const auto length=std::min<std::uint32_t>(memory.load<std::uint16_t>(descriptor),4096);
+    const auto* text=length?static_cast<const char*>(memory.access(memory.load<std::uint32_t>(descriptor+4),length)):"";
+    cpu.kernel->debug_print(cpu.kernel->context,{text,length});
+    cpu.eip=resume;
+}
 void invoke_native(Cpu& cpu, Memory& memory, std::uint32_t address) {
     if(trace_calls) trace_call(cpu,memory,address);
     cpu.eip = address;

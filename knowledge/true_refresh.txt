@@ -98,7 +98,8 @@ Implemented boundaries:
 14F00 starts a native scene step. The original full scene path runs at the
 selected rendering rate; the 2A640 wrapper uses a separate rendering deadline.
 Rates below 60 retain 60 scene/physics updates and present fewer fresh frames.
-Unlimited removes the rendering deadline. Elapsed-time debt is retained and
+Unlimited removes the rendering deadline. Elapsed-time debt is retained up to
+six 60 Hz ticks, so a long host stall does not replay at high speed, and
 individual physics steps are bounded to one original 1/60-second unit.
 
 Rule/input/resource/save calls in 14F00, the logical counters at 15110/1511B,

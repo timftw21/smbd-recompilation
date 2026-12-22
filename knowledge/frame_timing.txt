@@ -48,7 +48,9 @@ index and frame count. Simply waiting at Swap still leaves the original spin
 active and can lose updates when a display deadline crosses a vertical blank.
 The wait suspends only its guest fiber. Other guest threads, asynchronous I/O,
 timers, video callbacks and SDL's 48 kHz audio stream continue independently.
-Carry fractional nanoseconds and retain overdue steps. Mode/scene transitions
+Carry fractional nanoseconds and retain overdue steps, at most six outside
+movies. A window drag or debugger stop then slows the game as on the console
+instead of fast-forwarding it. Mode/scene transitions
 start a new epoch so time spent loading does not accelerate the next scene.
 E5990 reads movie pointer 756080 and sync flag 756088, then tail-calls
 the original D3D BlockUntilVerticalBlank (31D960) when both are active.

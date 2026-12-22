@@ -129,6 +129,7 @@ void diagnostic_record(std::string_view text) noexcept {
     append(text);append("\n");
 }
 void diagnostic_guest(const Cpu* cpu) noexcept {if(cpu) install_signal_stack();guest=cpu;}
+void reserve_diagnostic_stack() noexcept {} // The signal handler has its own stack.
 const std::filesystem::path& diagnostic_log() noexcept {return log_path;}
 void diagnostic_watch(unsigned,void*) {throw std::runtime_error("Hardware memory watches are Windows-only; use a native debugger.");}
 std::string check_memory_watch(bool) {throw std::runtime_error("Hardware memory-watch diagnostics are Windows-only.");}

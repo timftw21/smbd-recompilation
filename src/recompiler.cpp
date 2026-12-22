@@ -1653,6 +1653,12 @@ public:
         }
         case ZYDIS_MNEMONIC_INT3: case ZYDIS_MNEMONIC_INT:
             calls=true;
+            if(instruction.debug_print) {
+                restores=true;
+                body << "    commit();\n    cpu.eip=" << constant(instruction.address) << ";\n"
+                     << "    smbd::debug_print(cpu,memory," << constant(next) << ");\n    restore();\n";
+                break;
+            }
             body << "    commit();\n    cpu.eip=" << constant(next) << ";\n"
                  << "    throw smbd::GuestTrap(" << (ins.mnemonic==ZYDIS_MNEMONIC_INT3?3:operands[0].imm.value.u)
                  << ',' << constant(instruction.address) << ',' << constant(next) << ");\n";

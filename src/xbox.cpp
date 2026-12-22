@@ -281,7 +281,7 @@ struct Xbox::State {
     Thread* frame_thread=nullptr;
     void* scheduler=nullptr;
     bool converted=false,stopping=false,entry_returned=false,dispatcher_entered=false;
-    std::string boundary;
+    std::string boundary,last_debug_print;
     std::uint32_t next_handle=0x100,next_thread=4,heap_begin=0,gdt=0,kernel_cursor=0x1000,tick_address=0,shutdown_head=0;
     std::uint32_t thread_type=0,event_type=0,semaphore_type=0,file_type=0;
     std::uint32_t flicker_filter=0;
@@ -369,6 +369,15 @@ struct Xbox::State {
             auto& state=*static_cast<State*>(context);
             state.memory.publish_writes();
             if(state.host.publish_memory) state.host.publish_memory();
+        };
+        services.debug_print=[](void* context,std::string_view text) {
+            // The game also prints recoverable warnings. Log each new message once
+            // and keep the latest for an assertion that stops at the next INT3.
+            auto& state=*static_cast<State*>(context);
+            while(!text.empty() && (text.back()=='\n' || text.back()=='\r' || !text.back())) text.remove_suffix(1);
+            if(state.last_debug_print==text) return;
+            state.last_debug_print=text;
+            diagnostic_record("{\"type\":\"guest_debug_print\",\"message\":"+json(text)+'}');
         };
         bind<252>(); bind<253>(); bind<255>(); bind<258>(); bind<187>(); bind<184>(); bind<199>(); bind<217>();
         bind<165>(); bind<166>(); bind<171>(); bind<173>(); bind<179>(); bind<180>(); bind<182>();
@@ -782,6 +791,7 @@ struct Xbox::State {
     static void WINAPI fiber_entry(void* parameter) {
         auto& thread=*static_cast<Thread*>(parameter);
         auto& host=*thread.host;
+        reserve_diagnostic_stack();
         thread.state=ThreadState::running;
         try {
             if(host.stopping) throw ThreadExit{0xC0000120};
@@ -793,15 +803,8 @@ struct Xbox::State {
         catch(const GuestTrap& error) {
             if(!host.stopping) {
                 host.boundary=error.what();
-                // Xbox debug-print interrupts pass a counted ANSI string in ECX.
-                // Keep stopping at the trap, but retain the game's error message.
-                if(error.vector==0x2D && thread.cpu.registers[eax]==1) try {
-                    const auto descriptor=thread.cpu.registers[ecx];
-                    const auto length=host.memory.load<std::uint16_t>(descriptor);
-                    const auto pointer=host.memory.load<std::uint32_t>(descriptor+4);
-                    if(length && length<=4096)
-                        host.boundary+="; "+std::string(static_cast<const char*>(host.memory.access(pointer,length)),length);
-                } catch(...) {} // Do not replace the original failure with a reporting error.
+                // The game prints an assertion's message just before its INT3.
+                if(error.vector==3 && !host.last_debug_print.empty()) host.boundary+="; "+host.last_debug_print;
             }
         }
         catch(const std::exception& error) { if(!host.stopping) host.boundary=error.what(); }
@@ -1025,8 +1028,10 @@ struct Xbox::State {
         for(unsigned i=0;i<addresses.size();++i) if(const auto owner=dispatcher_owner(addresses[i])) {
             ++object_references[owner];references.owners[i]=owner;
         }
-        if(alertable) {dispatch_io();if(deliver_apcs()) return 0xC0;}
+        // A signalled object satisfies the wait before pending user APCs run.
+        if(alertable) dispatch_io();
         if(const auto result=take_wait(addresses,all)) return *result;
+        if(alertable && deliver_apcs()) return 0xC0;
         if(std::chrono::steady_clock::now()>=due) return timeout;
         ObjectWait pending{*current,addresses,all,{}};
         {
@@ -1129,6 +1134,7 @@ struct Xbox::State {
         double delta=1;
         if(!reset && (rate!=60 || (frame_display_paced && !movie_sync()))) {
             frame_debt+=std::chrono::duration<double>(now-frame_started).count()*60;
+            frame_debt=std::min(frame_debt,double(FrameClock::backlog_ticks));
             delta=std::min(1.0,frame_debt);frame_debt-=delta;
         }
         frame_started=now;timing_mode=mode;timing_scene=scene;
@@ -1274,7 +1280,9 @@ struct Xbox::State {
         if(main_frame) frame_display_paced=display_paced;
         if(display_paced) source_clock={};
         else {
-            const auto now=FrameClock::Clock::now();source_clock.due(main_frame?render_rate():60,now);source_clock.advance(now);
+            const auto now=FrameClock::Clock::now();source_clock.due(main_frame?render_rate():60,now);
+            if(!movie) source_clock.limit_backlog(now);
+            source_clock.advance(now);
             // Movies retain overdue slots so that a costly decoded frame can
             // use the following frame's budget without losing movie ticks.
             while(FrameClock::Clock::now()<source_clock.next()) yield(ThreadState::waiting,0,source_clock.next());
@@ -2116,6 +2124,11 @@ struct Xbox::State {
         }
         return file.device?disc->size():file.entry.directory()?0:file.entry.size;
     }
+    void store_file_times(std::uint32_t output,const BY_HANDLE_FILE_INFORMATION& native) {
+        // FATX has one update timestamp, exposed as both the last write and change time.
+        const FILETIME times[]={native.ftCreationTime,native.ftLastAccessTime,native.ftLastWriteTime,native.ftLastWriteTime};
+        for(unsigned i=0;i<4;++i) memory.store<std::uint64_t>(output+i*8,(std::uint64_t(times[i].dwHighDateTime)<<32)|times[i].dwLowDateTime);
+    }
     std::uint32_t file_information(OpenFile& file,std::uint32_t output,std::uint32_t length,unsigned type,std::uint32_t& written) {
         unsigned required;
         switch(type) {
@@ -2139,9 +2152,7 @@ struct Xbox::State {
             BY_HANDLE_FILE_INFORMATION native{};
             if(!GetFileInformationByHandle(file.native,&native)) return file_error(GetLastError());
             attributes=native.dwFileAttributes;
-            // FATX has one update timestamp. Both basic and network information expose it in both slots.
-            const FILETIME times[]={native.ftCreationTime,native.ftLastAccessTime,native.ftLastWriteTime,native.ftLastWriteTime};
-            for(unsigned i=0;i<4;++i) memory.store<std::uint64_t>(output+i*8,(std::uint64_t(times[i].dwHighDateTime)<<32)|times[i].dwLowDateTime);
+            store_file_times(output,native);
         }
         switch(type) {
         case 4:memory.store<std::uint32_t>(output+32,attributes);break;
@@ -2315,6 +2326,13 @@ struct Xbox::State {
                         std::memset(memory.access(destination,required),0,required);
                         memory.store<std::uint32_t>(destination+4,static_cast<std::uint32_t>(file.listing_position));
                         if(type==1) {
+                            if(file.native!=INVALID_HANDLE_VALUE) {
+                                OpenFile item;item.native=CreateFileW((file.host_path/entry.name).c_str(),FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,nullptr);
+                                BY_HANDLE_FILE_INFORMATION native{};
+                                // The listing is a snapshot; a file deleted since then keeps empty times.
+                                if(item.native!=INVALID_HANDLE_VALUE && GetFileInformationByHandle(item.native,&native)) store_file_times(destination+8,native);
+                            }
                             memory.store<std::uint64_t>(destination+40,entry.directory()?0:entry.size);
                             const auto unit=file.native!=INVALID_HANDLE_VALUE?16384ULL:2048ULL;
                             memory.store<std::uint64_t>(destination+48,entry.directory()?0:(static_cast<std::uint64_t>(entry.size)+unit-1)&~(unit-1));
@@ -2628,10 +2646,10 @@ struct Xbox::State {
             if(found==allocations.end()) { finish(cpu,8,invalid_parameter); return; }
             const auto physical=base>=0x80000000U?base&0x0FFFFFFFU:base,alias=base>=0x80000000U?base&0xF0000000U:0U;
             const auto index=(physical-found->first)/page,protect=found->second.pages[index];
-            auto first=index,last=index+1;
-            while(first && found->second.pages[first-1]==protect) --first;
+            // The region starts at the queried page, not at earlier matching pages.
+            auto last=index+1;
             while(last<found->second.pages.size() && found->second.pages[last]==protect) ++last;
-            const std::uint32_t information[]={alias|(found->first+first*page),alias|found->first,found->second.protect,(last-first)*page,
+            const std::uint32_t information[]={alias|(found->first+index*page),alias|found->first,found->second.protect,(last-index)*page,
                 static_cast<std::uint32_t>(protect?MEM_COMMIT:MEM_RESERVE),protect,MEM_PRIVATE};
             std::memcpy(memory.access(output,sizeof(information)),information,sizeof(information)); finish(cpu,8,success);
         } else if constexpr(Ordinal==291) {
@@ -2851,9 +2869,24 @@ struct Xbox::State {
             const auto index=argument(cpu,0);
             // The compatibility profile owns these settings; they are not a dump
             // of the original machine's EEPROM or cryptographic keys.
+            constexpr std::uint32_t language=1; // English.
+            const auto video=host.widescreen?0x00010000U:0U,bias=static_cast<std::uint32_t>(local_time_bias());
+            if(index==0xFF) {
+                // The whole user-settings block. XAPI 305965 reads its time zone
+                // to show save times locally. The bias already includes daylight
+                // saving, so the transition dates stay empty.
+                std::array<std::uint32_t,24> settings{};
+                settings[1]=bias;settings[12]=language;settings[13]=video;
+                const auto length=argument(cpu,4);if(length) memory.store<std::uint32_t>(length,sizeof(settings));
+                if(argument(cpu,3)<sizeof(settings)) {finish(cpu,20,buffer_too_small);return;}
+                memory.store<std::uint32_t>(argument(cpu,1),REG_BINARY);
+                std::memcpy(memory.access(argument(cpu,2),sizeof(settings)),settings.data(),sizeof(settings));
+                finish(cpu,20,success);return;
+            }
             std::optional<std::uint32_t> value;
-            if(index==7) value=1; // English.
-            else if(index==8) value=host.widescreen?0x00010000U:0U;
+            if(index==0) value=bias;
+            else if(index==7) value=language;
+            else if(index==8) value=video;
             else if(index==9 || index==10 || index==17) value=0; // Stereo, no parental restriction.
             else if(index==0x103) value=0x00400100; // NTSC-M factory AV region.
             else if(index==0x104) value=1; // North American game region.
@@ -3134,7 +3167,24 @@ std::string check_services(Xbe& image,const std::filesystem::path& disc,const st
         exercise([&] {call(222,{semaphore,2,0});},semaphore_object,false,0,semaphore_object,false,0);
         require(memory.load<std::uint32_t>(semaphore_object[0]+4)==0,"each released semaphore wait consumes one count");
         call(187,{semaphore});
+        // A pending user APC must not hide an object that is already signalled.
+        call(225,{sync,0});issuer.apcs.push_back({image.entry,0,0});
+        require(call(234,{sync,1,1,0})==success && issuer.apcs.size()==1 && memory.load<std::uint32_t>(sync_obj+4)==0,
+            "signalled object satisfies an alertable wait before pending APCs");
+        issuer.apcs.clear();
         call(187,{sync});call(187,{notify});
+    }
+    {
+        // The original FileTimeToLocalFileTime reads the console time zone.
+        constexpr std::uint64_t utc=132537600000000000ULL;
+        memory.store<std::uint64_t>(scratch+0x600,utc);
+        auto& cpu=issuer.cpu;cpu.kernel=&s.services;cpu.registers[esp]=scratch+0x1800;
+        memory.store<std::uint32_t>(scratch+0x1800,return_sentinel);
+        memory.store<std::uint32_t>(scratch+0x1804,scratch+0x600);memory.store<std::uint32_t>(scratch+0x1808,scratch+0x608);
+        invoke_native(cpu,memory,0x00305F17);
+        require(cpu.eip==return_sentinel && cpu.registers[eax]==1 &&
+            memory.load<std::uint64_t>(scratch+0x608)==utc-static_cast<std::uint64_t>(std::int64_t(local_time_bias())*600000000),
+            "original local-time conversion uses the host time zone");
     }
     require(call(301,{0xC000004A})==156,"suspend-count overflow maps to ERROR_SIGNAL_REFUSED");
     constexpr std::string_view name="\\Device\\CdRom0\\default.xbe";
@@ -3336,6 +3386,22 @@ std::string check_services(Xbe& image,const std::filesystem::path& disc,const st
             "standard information follows delete disposition");
     }
     call(187,{delete_handle});call(187,{metadata_handle});
+    {
+        constexpr std::string_view directory="\\Device\\Harddisk0\\Partition1\\";
+        std::memcpy(memory.access(scratch+0x500,directory.size()),directory.data(),directory.size());
+        memory.store<std::uint16_t>(scratch+0x80,static_cast<std::uint16_t>(directory.size()));memory.store<std::uint32_t>(scratch+0x84,scratch+0x500);
+        require(call(202,{scratch,0x100001,scratch+0x40,scratch+0x20,3,0x4021})==success,"open native storage directory");
+        const auto handle=memory.load<std::uint32_t>(scratch);
+        constexpr std::string_view pattern="alignment.bin";
+        std::memcpy(memory.access(scratch+0x540,pattern.size()),pattern.data(),pattern.size());
+        memory.store<std::uint16_t>(scratch+0x90,static_cast<std::uint16_t>(pattern.size()));
+        memory.store<std::uint16_t>(scratch+0x92,static_cast<std::uint16_t>(pattern.size()));memory.store<std::uint32_t>(scratch+0x94,scratch+0x540);
+        require(call(207,{handle,0,0,0,scratch+0x20,scratch+0x1400,0x148,1,scratch+0x90,0})==success &&
+            memory.load<std::uint64_t>(scratch+0x1400+40)==512 && memory.load<std::uint64_t>(scratch+0x1400+8)!=0 &&
+            memory.load<std::uint64_t>(scratch+0x1400+24)!=0,"save listing reports size and timestamps");
+        call(187,{handle});
+        memory.store<std::uint16_t>(scratch+0x80,static_cast<std::uint16_t>(writable.size()));memory.store<std::uint32_t>(scratch+0x84,scratch+0x100);
+    }
     const auto reference=CreateFileW(native_path.c_str(),GENERIC_ALL,7,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,nullptr);
     const auto full_access_status=reference==INVALID_HANDLE_VALUE?file_error(GetLastError()):success;
     if(reference!=INVALID_HANDLE_VALUE) CloseHandle(reference);
@@ -3453,9 +3519,9 @@ std::string check_services(Xbe& image,const std::filesystem::path& disc,const st
     for(const auto alias:{0U,0x80000000U,0xF0000000U}) {
         const auto base=(mapped&0x0FFFFFFFU)|alias;
         require(call(217,{base+page,scratch+0x300})==success,"query mapped allocation");
-        require(memory.load<std::uint32_t>(scratch+0x300)==base && memory.load<std::uint32_t>(scratch+0x304)==base &&
-            memory.load<std::uint32_t>(scratch+0x30C)==2*page && memory.load<std::uint32_t>(scratch+0x314)==PAGE_READWRITE,
-            "memory query retains region bounds and the requested address alias");
+        require(memory.load<std::uint32_t>(scratch+0x300)==base+page && memory.load<std::uint32_t>(scratch+0x304)==base &&
+            memory.load<std::uint32_t>(scratch+0x30C)==page && memory.load<std::uint32_t>(scratch+0x314)==PAGE_READWRITE,
+            "memory query starts at the requested page and retains its address alias");
     }
     require(call(172,{mapped,2*page})==2,"release mapped diagnostic allocation");
     s.current=nullptr;

@@ -13,6 +13,7 @@
 #ifdef _WIN32
 #include <Windows.h>
 #include <commdlg.h>
+#include <cderr.h>
 #else
 #include <mutex>
 #endif
@@ -74,20 +75,14 @@ void Settings::save(const std::filesystem::path& path) const {
     if(text.find('\r')!=std::string::npos || std::string_view(executable.data()).find('\n')!=std::string_view::npos ||
        std::string_view(disc.data()).find('\n')!=std::string_view::npos) throw std::runtime_error("Game paths cannot contain line breaks");
     if(path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
-    auto temporary=path;temporary+=".tmp";write_text(temporary,text,true);
-#ifdef _WIN32
-    if(!MoveFileExW(temporary.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
-        throw std::runtime_error("Cannot save settings");
-#else
-    std::filesystem::rename(temporary,path);
-#endif
+    write_text(path,text,true);
 }
 void Settings::validate() const {
     Xbe image(executable_path());
     if(!image.supported()) throw std::runtime_error("Select the supported US Xbox release of Super Monkey Ball Deluxe");
     Disc source(disc_path());source.verified_executable();
 }
-float Settings::output_gain(bool focused) const {return muted || (mute_on_focus_loss && !focused)?0.0f:volume/100.0f;}
+float Settings::output_gain(bool focused) const {return muted || (mute_on_focus_loss && !focused)?0.0f:std::clamp(volume,0,100)/100.0f;}
 float Settings::display_aspect() const {return aspect==2?21.0f/9:aspect==1?16.0f/9:4.0f/3;}
 std::filesystem::path Settings::executable_path() const {return root/utf8_path(executable.data());}
 std::filesystem::path Settings::disc_path() const {return root/utf8_path(disc.data());}
@@ -321,7 +316,7 @@ SettingsUi::SettingsUi(SDL_Window* window,Renderer& renderer,Settings& settings,
         auto* surface=SDL_CreateSurfaceFrom(static_cast<int>(icon.width),static_cast<int>(icon.height),SDL_PIXELFORMAT_RGBA32,
             const_cast<std::byte*>(icon.rgba.data()),static_cast<int>(icon.width*4));
         if(surface) {SDL_SetWindowIcon(window,surface);SDL_DestroySurface(surface);}
-    } catch(const std::exception& error) {message(error.what());}
+    } catch(const std::exception& error) {message(error_text(error));}
 }
 SettingsUi::~SettingsUi() {show_cursor();ImGui_ImplDX11_Shutdown();ImGui_ImplSDL3_Shutdown();ImGui::DestroyContext();}
 void SettingsUi::refresh_scale() {
@@ -391,7 +386,7 @@ bool SettingsUi::event(const SDL_Event& event) {
         if(captured) {
             auto& binding=settings_.bindings[binding_action_];(binding_controller_?binding.gamepad:binding.keyboard)=code;binding_action_=-1;
             if(binding_controller_) {binding_release_=code;binding_device_=event.type==SDL_EVENT_GAMEPAD_AXIS_MOTION?event.gaxis.which:event.gbutton.which;}
-            try {settings_.save(path_);} catch(const std::exception& error) {message(error.what());}
+            try {settings_.save(path_);} catch(const std::exception& error) {message(error_text(error));}
         }
         if(cancel) {
             binding_action_=-1;
@@ -428,14 +423,17 @@ struct SettingsUi::FileDialog {
 bool SettingsUi::browse(std::array<char,settings_path_capacity>& value,bool disc) {
     try {
 #ifdef _WIN32
-    std::array<wchar_t,32768> path{};const auto initial=wide(value.data());
+    // The dialog rejects forward slashes, which the default paths use.
+    std::array<wchar_t,32768> path{};const auto initial=(settings_.root/utf8_path(value.data())).make_preferred().native();
     if(initial.size()<path.size()) std::copy(initial.begin(),initial.end(),path.begin());
     OPENFILENAMEW dialog{};dialog.lStructSize=sizeof(dialog);
     dialog.hwndOwner=static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(window_),SDL_PROP_WINDOW_WIN32_HWND_POINTER,nullptr));
     dialog.lpstrFile=path.data();dialog.nMaxFile=static_cast<DWORD>(path.size());
     dialog.lpstrFilter=disc?L"Xbox disc image (*.iso)\0*.iso\0All files\0*.*\0":L"Xbox executable (*.xbe)\0*.xbe\0All files\0*.*\0";
     dialog.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
-    if(!GetOpenFileNameW(&dialog)) {if(CommDlgExtendedError()) throw std::runtime_error("Could not open the file picker");return false;}
+    auto opened=GetOpenFileNameW(&dialog);
+    if(!opened && CommDlgExtendedError()==FNERR_INVALIDFILENAME) {path[0]=0;opened=GetOpenFileNameW(&dialog);} // Such as a mistyped path.
+    if(!opened) {if(CommDlgExtendedError()) throw std::runtime_error("Could not open the file picker");return false;}
     copy_text(value.data(),value.size(),utf8(path.data()));return true;
 #else
     if(dialog_) return false;
@@ -457,7 +455,7 @@ bool SettingsUi::browse(std::array<char,settings_path_capacity>& value,bool disc
     },pending.release(),window_,disc?disc_filters:executable_filters,2,location.c_str(),false);
     return false;
 #endif
-    } catch(const std::exception& error) {file_message(error.what());return false;}
+    } catch(const std::exception& error) {file_message(error_text(error));return false;}
 }
 void SettingsUi::draw(bool playing,bool recording,double fps,const std::function<void()>& capture,const std::function<void()>& performance) {
     auto& io=ImGui::GetIO();
@@ -583,7 +581,7 @@ void SettingsUi::draw(bool playing,bool recording,double fps,const std::function
                 break;
             }
             case 2:
-                ImGui::SeparatorText("OUTPUT");label("Master volume");changed|=ImGui::SliderInt("##Volume",&settings_.volume,0,100,"%d%%");
+                ImGui::SeparatorText("OUTPUT");label("Master volume");changed|=ImGui::SliderInt("##Volume",&settings_.volume,0,100,"%d%%",ImGuiSliderFlags_AlwaysClamp);
                 help("Applies to both music and sound effects.");changed|=ImGui::Checkbox("Mute",&settings_.muted);
                 help("Silences game audio while keeping your volume setting.");
                 changed|=ImGui::Checkbox("Mute on focus loss",&settings_.mute_on_focus_loss);
@@ -706,7 +704,7 @@ void SettingsUi::draw(bool playing,bool recording,double fps,const std::function
                 for(auto item=messages_.rbegin();item!=messages_.rend();++item) {ImGui::TextWrapped("%s",item->c_str());ImGui::Spacing();}
                 break;
             }
-        } catch(const std::exception& error) {if(category==0) file_message(error.what());else message(error.what());}
+        } catch(const std::exception& error) {if(category==0) file_message(error_text(error));else message(error_text(error));}
         ImGui::EndChild();ImGui::Separator();
         ImGui::PushStyleColor(ImGuiCol_Text,ImVec4{.12f,.12f,.035f,1});ImGui::PushStyleColor(ImGuiCol_Button,ImVec4{1,.8f,.12f,1});
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered,ImVec4{1,.88f,.25f,1});ImGui::PushStyleColor(ImGuiCol_ButtonActive,ImVec4{.95f,.7f,.05f,1});
@@ -718,7 +716,10 @@ void SettingsUi::draw(bool playing,bool recording,double fps,const std::function
         if(action_button(playing?"Close settings":"Play game")) {if(playing) {visible=false;binding_action_=-1;} else launch=true;}
         ImGui::PopStyleColor(4);
         if(playing && action_button("Restart game")) restart=true;
-        if(action_button("Restore defaults")) {settings_=Settings(settings_.root);files_message_.clear();binding_action_=-1;changed=true;message("Default settings restored.");}
+        if(action_button("Restore defaults")) {
+            // Keep the selected game files; an installed copy has no usable default for them.
+            Settings defaults(settings_.root);defaults.executable=settings_.executable;defaults.disc=settings_.disc;
+            settings_=std::move(defaults);binding_action_=-1;changed=true;message("Default settings restored.");}
         if(action_button("Exit game")) quit=true;
         ImGui::EndDisabled();ImGui::End();
     }
@@ -732,7 +733,7 @@ void SettingsUi::draw(bool playing,bool recording,double fps,const std::function
     if(settings_.fullscreen!=was_fullscreen && !SDL_SetWindowFullscreen(window_,settings_.fullscreen)) {
         settings_.fullscreen=was_fullscreen;message(SDL_GetError());
     }
-    if(changed) try {settings_.save(path_);} catch(const std::exception& error) {message(error.what());}
+    if(changed) try {settings_.save(path_);} catch(const std::exception& error) {message(error_text(error));}
     if(presence_) presence_->update(settings_.discord_presence && !quit && !restart,playing,activity_);
     ImGui::Render();
     if(animation_>0 && animation_<1) {

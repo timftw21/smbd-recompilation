@@ -30,6 +30,39 @@ struct Temporary {
     }
     ~Temporary() {std::error_code error;std::filesystem::remove(path,error);}
 };
+bool linked(const std::filesystem::path& path) {
+    const auto type=std::filesystem::symlink_status(path).type();
+#ifdef _WIN32
+    if(type==std::filesystem::file_type::junction) return true;
+#endif
+    return type==std::filesystem::file_type::symlink;
+}
+std::string install_settings(const std::filesystem::path& settings,const std::filesystem::path& iso,bool copy_disc) {
+    const auto disc_path=path_text(copy_disc?std::filesystem::path("data/local/game.iso"):std::filesystem::absolute(iso).lexically_normal());
+    if(disc_path.size()>=settings_path_capacity || disc_path.find_first_of("\r\n")!=std::string::npos)
+        throw std::runtime_error("The game-image path is too long or contains a line break.");
+    std::string preferences="executable=data/local/default.xbe\ndisc="+disc_path+'\n';
+    if(std::filesystem::exists(settings)) {
+        if(std::filesystem::file_size(settings)>settings_byte_limit) throw std::runtime_error("Existing settings file exceeds 16 KiB.");
+        std::ifstream input(settings,std::ios::binary);std::string line;
+        while(std::getline(input,line)) {
+            if(line.contains('\0')) throw std::runtime_error("Settings contain an embedded zero byte.");
+            if(!line.starts_with("executable=") && !line.starts_with("disc=")) preferences+=line+'\n';
+        }
+        if(input.bad() || !input.eof()) throw std::runtime_error("Cannot read existing settings.");
+    }
+    if(preferences.size()>settings_byte_limit) throw std::runtime_error("Updated settings would exceed 16 KiB.");
+    return preferences;
+}
+}
+void refresh_install_settings(const std::filesystem::path& current,const std::filesystem::path& staged,
+                              const std::filesystem::path& iso,bool copy_disc) {
+    if(std::filesystem::exists(current)) write_text(staged,install_settings(current,iso,copy_disc),true);
+}
+bool retained_folder(const std::filesystem::path& root,const std::filesystem::path& child) {
+    const auto name=child.filename();
+    if((name!="data" && name!="logs" && name!="captures" && name!="build") || linked(child) || !std::filesystem::is_directory(child)) return false;
+    return name!="data" || (!std::filesystem::exists(root/"data/local/default.xbe") && !std::filesystem::exists(root/"data/local/game.iso"));
 }
 void mark_install_staging(const std::filesystem::path& path) {
     write_text(path/staging_marker,install_marker,false);
@@ -125,27 +158,17 @@ std::string install_game_files(const std::filesystem::path& iso,const std::files
     const auto cancelled=[&] {if(cancel && cancel->load()) throw std::runtime_error("Installation cancelled. Your original game image and saves were kept.");};
     cancelled();
     Disc disc(iso);const auto entry=disc.verified_executable();
-    const auto root=std::filesystem::absolute(directory).lexically_normal();
-    if(root==root.root_path() || std::filesystem::weakly_canonical(root)!=root)
+    // Links above the selected folder are resolved once; none may appear inside it.
+    auto root=std::filesystem::absolute(directory).lexically_normal();
+    if(!root.has_filename()) root=root.parent_path();
+    if(root!=root.root_path()) root=std::filesystem::weakly_canonical(root.parent_path())/root.filename();
+    if(root==root.root_path() || linked(root))
         throw std::runtime_error("Choose an installation folder without links or junctions.");
     const auto local=root/"data/local";
-    if(std::filesystem::weakly_canonical(local)!=local) throw std::runtime_error("The game-data folder crosses a link or junction.");
+    if(linked(root/"data") || linked(local)) throw std::runtime_error("The game-data folder crosses a link or junction.");
     std::filesystem::create_directories(local);
     const auto executable=local/"default.xbe",settings=local/"settings.cfg",image=local/"game.iso";
-    const auto disc_path=path_text(copy_disc?std::filesystem::path("data/local/game.iso"):std::filesystem::absolute(iso).lexically_normal());
-    if(disc_path.size()>=settings_path_capacity || disc_path.find_first_of("\r\n")!=std::string::npos)
-        throw std::runtime_error("The game-image path is too long or contains a line break.");
-    std::string preferences="executable=data/local/default.xbe\ndisc="+disc_path+'\n';
-    if(std::filesystem::exists(settings)) {
-        if(std::filesystem::file_size(settings)>settings_byte_limit) throw std::runtime_error("Existing settings file exceeds 16 KiB.");
-        std::ifstream input(settings,std::ios::binary);std::string line;
-        while(std::getline(input,line)) {
-            if(line.contains('\0')) throw std::runtime_error("Settings contain an embedded zero byte.");
-            if(!line.starts_with("executable=") && !line.starts_with("disc=")) preferences+=line+'\n';
-        }
-        if(input.bad() || !input.eof()) throw std::runtime_error("Cannot read existing settings.");
-    }
-    if(preferences.size()>settings_byte_limit) throw std::runtime_error("Updated settings would exceed 16 KiB.");
+    const auto preferences=install_settings(settings,iso,copy_disc);
     if(progress) progress(0,copy_disc?"Copying your game image":"Preparing game files");
     const bool same_image=std::filesystem::exists(image) && std::filesystem::equivalent(iso,image);
     if(copy_disc && !same_image) {

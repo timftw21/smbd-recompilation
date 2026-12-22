@@ -192,8 +192,11 @@ DepthKey depth_key(const RenderState& s) {
     return {std::uint32_t(s.depth_test),std::uint32_t(s.depth_write),s.depth_function,std::uint32_t(s.stencil_test),s.stencil_function,
         s.stencil_read_mask,s.stencil_write_mask,s.stencil_fail,s.stencil_depth_fail,s.stencil_pass};
 }
+// Culling and polygon offset never apply to lines, which may be drawn as quads.
+bool line_primitive(const RenderState& s) {return s.primitive>=2 && s.primitive<=4;}
 RasterKey raster_key(const RenderState& s) {
-    return {std::uint32_t(s.cull),s.cull_face,std::uint32_t(s.front_ccw),std::uint32_t(s.scissor_test),std::uint32_t(s.polygon_offset),
+    const bool line=line_primitive(s);
+    return {std::uint32_t(s.cull && !line),s.cull_face,std::uint32_t(s.front_ccw),std::uint32_t(s.scissor_test),std::uint32_t(s.polygon_offset && !line),
         std::bit_cast<std::uint32_t>(s.polygon_offset_scale),std::bit_cast<std::uint32_t>(s.polygon_offset_bias)};
 }
 SamplerKey sampler_key(const RenderState& s,unsigned stage) {
@@ -483,6 +486,9 @@ struct Renderer::Impl {
     ComPtr<ID3D11RenderTargetView> rtv;
     ComPtr<ID3D11DepthStencilView> dsv;
     ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11GeometryShader> wide_line;
+    ComPtr<ID3D11Buffer> line_constants;
+    Float4 last_line{};
     std::array<ComPtr<ID3D11PixelShader>,9> combiners;
     std::array<ComPtr<ID3D11VertexShader>,7> fixed_vertices;
     std::array<Bytes,7> fixed_signatures;
@@ -626,13 +632,19 @@ struct Renderer::Impl {
         const auto path=interface_disk_path(entry.content,factor);
         std::ifstream file(path,std::ios::binary);
         if(!file) return false;
+        // Remove a truncated or outdated image so that its replacement is saved.
+        const auto reject=[&] {
+            file.close();std::error_code error;const auto size=std::filesystem::file_size(path,error);
+            if(!error && std::filesystem::remove(path,error)) interface_disk_bytes-=std::min(size,interface_disk_bytes);
+            return false;
+        };
         InterfaceDiskHeader header{},expected=interface_disk_header(width,height,false);
-        if(!file.read(reinterpret_cast<char*>(&header),sizeof(header))) return false;
+        if(!file.read(reinterpret_cast<char*>(&header),sizeof(header))) return reject();
         expected.network=header.network;
-        if(std::memcmp(&header,&expected,sizeof(header))) return false;
+        if(std::memcmp(&header,&expected,sizeof(header))) return reject();
         std::vector<std::byte> pixels(std::size_t(width)*height*4);
         if(!file.read(reinterpret_cast<char*>(pixels.data()),static_cast<std::streamsize>(pixels.size())) ||
-           file.peek()!=std::char_traits<char>::eof()) return false;
+           file.peek()!=std::char_traits<char>::eof()) return reject();
         std::size_t bytes=0;
         for(unsigned w=width,h=height;;w=std::max(1U,w/2),h=std::max(1U,h/2)) {bytes+=std::size_t(w)*h*4;if(w==1 && h==1) break;}
         if(!make_interface_room(bytes)) return false;
@@ -673,7 +685,7 @@ struct Renderer::Impl {
                 file.write(reinterpret_cast<const char*>(&header),sizeof(header));
                 for(unsigned y=0;y<header.height;++y)
                     file.write(static_cast<const char*>(mapped.pData)+std::size_t(y)*mapped.RowPitch,static_cast<std::streamsize>(header.width)*4);
-                written=static_cast<bool>(file);
+                file.close();written=static_cast<bool>(file); // The last buffered bytes can still fail.
             }
             context->Unmap(save->staging.Get(),0);
             std::error_code error;
@@ -922,7 +934,9 @@ struct Renderer::Impl {
         DXGI_ADAPTER_DESC description{};
         checked(gpu->GetDesc(&description), "Adapter description");
         adapter = utf8(description.Description);
-        target_limit=std::clamp<std::size_t>(description.DedicatedVideoMemory/4,256ULL*1024*1024,2ULL*1024*1024*1024);
+        // Integrated adapters report little dedicated memory and draw from shared memory.
+        target_limit=std::clamp<std::size_t>(std::max(description.DedicatedVideoMemory/4,description.SharedSystemMemory/8),
+            256ULL*1024*1024,4ULL*1024*1024*1024);
         for(unsigned count:{2U,4U,8U}) {
             bool supported=true;
             for(auto format:{DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_B5G6R5_UNORM,DXGI_FORMAT_D16_UNORM,DXGI_FORMAT_D24_UNORM_S8_UINT}) {
@@ -939,6 +953,10 @@ struct Renderer::Impl {
         resize(w,h);
         const auto code = shader(ShaderKind::passthrough);
         checked(device->CreateVertexShader(code.data(),code.size(),nullptr,&vs), "Vertex shader");
+        const auto wide=shader(ShaderKind::wide_line);
+        checked(device->CreateGeometryShader(wide.data(),wide.size(),nullptr,&wide_line),"Wide line shader");
+        D3D11_BUFFER_DESC line_desc{};line_desc.ByteWidth=sizeof(Float4);line_desc.Usage=D3D11_USAGE_DEFAULT;line_desc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        checked(device->CreateBuffer(&line_desc,nullptr,&line_constants),"Wide line constants");
         const D3D11_INPUT_ELEMENT_DESC inputs[] = {
             {"POSITION",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,0,D3D11_INPUT_PER_VERTEX_DATA,0},
             {"COLOR",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,16,D3D11_INPUT_PER_VERTEX_DATA,0},
@@ -1186,6 +1204,10 @@ void Renderer::image_quality(unsigned scale,unsigned quality,unsigned anisotropy
         bytes+=std::size_t(image.width)*image.height*scale*scale*
             ((shared?0:r.color_size(image.color_format)*(samples+(samples>1?1:0)))+r.depth_size(image.depth_format)*samples);
     }
+    const auto allocated=bytes;
+    // The game creates more surfaces as it runs, up to about 7.5 full-size color
+    // and depth images in the captured scenes. Refuse a setting they cannot fit.
+    if(rebuild) bytes=std::max(bytes,pixels*(4*(samples+(samples>1?1:0))+4*samples)*8);
     const auto presentation=r.window?pixels*4:0;
     const auto aa_bytes=quality && quality<=3?pixels*4:0;
     if(bytes+presentation+aa_bytes>r.target_limit)
@@ -1219,7 +1241,7 @@ void Renderer::image_quality(unsigned scale,unsigned quality,unsigned anisotropy
                 *output.dirty=samples>1;
             }
         } catch(...) {r.select_target(r.current_target);throw;}
-        r.targets=std::move(targets);r.target_bytes=bytes;r.resolution_scale=scale;r.samples=samples;
+        r.targets=std::move(targets);r.target_bytes=allocated;r.resolution_scale=scale;r.samples=samples;
         for(const auto& [id,image]:r.targets) if(id) r.textures[id]=image.texture_view;
         if(copy) r.multisample_copy=std::move(copy);
         r.published=std::move(published);r.published_view=std::move(published_view);r.published_bytes=presentation;r.published_ready=false;
@@ -2385,6 +2407,14 @@ void Renderer::Impl::draw(const RenderState& state,Bytes vertex_bytes,std::size_
         if(indices.empty()) r.context->Draw(static_cast<UINT>(vertex_count),0);
         else r.context->DrawIndexed(static_cast<UINT>(indices.size()),0,0);
     };
+    const auto line_pixels=std::max(1.0f,state.line_width*float(r.resolution_scale));
+    const bool wide=line_primitive(state) && line_pixels!=1;
+    if(wide) {
+        const Float4 size{float(r.width*r.resolution_scale)/2,float(r.height*r.resolution_scale)/2,line_pixels/2,0};
+        if(size!=r.last_line) {r.context->UpdateSubresource(r.line_constants.Get(),0,nullptr,size.data(),0,0);r.last_line=size;}
+        auto* buffer=r.line_constants.Get();
+        r.context->GSSetConstantBuffers(0,1,&buffer);r.context->GSSetShader(r.wide_line.Get(),nullptr,0);
+    }
     bool scissor_bound=bound && bound->raster==bindings.raster;
     if(bound) bindings.scissor=bound->scissor;
     const auto clipped=[&](const ScissorRect& rect) {
@@ -2401,6 +2431,8 @@ void Renderer::Impl::draw(const RenderState& state,Bytes vertex_bytes,std::size_
     if(!state.scissor_test) issue();
     else if(!state.window_count) clipped(state.scissor);
     else draw_clip_windows(state,clipped);
+    // Every other pass draws without a geometry shader.
+    if(wide) r.context->GSSetShader(nullptr,nullptr,0);
     r.bound_draw=bindings;
     ++r.stats.draws; r.stats.vertices += count;
 }
@@ -2654,7 +2686,7 @@ std::string check_image_copy(bool warp,bool debug,unsigned antialiasing) {
         renderer.release_texture(texture);
     }
     const auto errors=renderer.errors();
-    cases.emplace_back("D3D11 validation clean",errors.empty());
+    if(Renderer::debug_layer_available) cases.emplace_back("D3D11 validation clean",errors.empty());
     const auto passed=std::ranges::all_of(cases,[](const auto& test){return test.second;});
     std::string report="{\"format\":\"smbd-image-copy-v1\",\"adapter\":"+json(renderer.adapter())+
         ",\"antialiasing\":"+std::to_string(antialiasing)+",\"msaa_supported\":[";
@@ -2797,7 +2829,7 @@ std::string check_movie_upscaling(const std::filesystem::path& directory,const s
             scale,upscaled.width,upscaled.height,flat,smooth,smooth_max,ratio,colour_deviation,stepped_deviation,ordinary_ms,movie_ms,movie_ms-ordinary_ms,frames);
         for(auto& message:renderer.errors()) errors.push_back(std::move(message));
     }
-    cases.emplace_back("D3D11 validation clean",errors.empty());
+    if(Renderer::debug_layer_available) cases.emplace_back("D3D11 validation clean",errors.empty());
     const auto passed=std::ranges::all_of(cases,[](const auto& test){return test.second;});
     std::string report=std::format("{{\"format\":\"smbd-movie-upscaling-v1\",\"adapter\":{},\"passed\":{},\"captured_frame\":{},\"scales\":[{}],\"cases\":[",
         json(adapter),passed,frame.empty()?std::string("null"):json(utf8(frame.wstring())),scales);
@@ -3076,7 +3108,7 @@ std::string check_hud_upscaling(const std::filesystem::path& directory,std::span
         for(auto& message:scene.errors()) errors.push_back(std::move(message));
     }
     for(auto& message:renderer.errors()) errors.push_back(std::move(message));
-    cases.emplace_back("D3D11 validation clean",errors.empty());
+    if(Renderer::debug_layer_available) cases.emplace_back("D3D11 validation clean",errors.empty());
     const auto passed=std::ranges::all_of(cases,[](const auto& test){return test.second;});
     std::string report=std::format("{{\"format\":\"smbd-hud-upscaling-v1\",\"adapter\":{},\"passed\":{},\"model_sha256\":{},\"benchmarks\":[{}],\"results\":[{}],\"cases\":[",
         json(adapter),passed,json(upscaler_model_sha256),benchmarks,results);

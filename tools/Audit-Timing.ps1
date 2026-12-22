@@ -310,8 +310,8 @@ try {
                                     }
                                     if (![double]::IsFinite($value)) { $failure="Non-finite $($observation.name) at $time ticks." }
                                     if ($null -ne $expected) {
-                                        $error = [Math]::Abs($value-$expected); $maximum=[Math]::Max($maximum,$error)
-                                        if ($error -gt $observation.tolerance -and !$failure) { $failure="$($observation.name) at $time ticks: $value, expected $expected (tolerance $($observation.tolerance))." }
+                                        $difference = [Math]::Abs($value-$expected); $maximum=[Math]::Max($maximum,$difference)
+                                        if ($difference -gt $observation.tolerance -and !$failure) { $failure="$($observation.name) at $time ticks: $value, expected $expected (tolerance $($observation.tolerance))." }
                                     }
                                     if ($sample -eq $samples.Count-1) { $last.Add($value) }
                                 }

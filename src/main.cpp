@@ -71,7 +71,7 @@ struct WriteWatches {
     ~WriteWatches() {
         for(unsigned slot=0;slot<count;++slot) try {smbd::diagnostic_watch(slot,nullptr);}
         catch(const std::exception& error) {
-            smbd::diagnostic_record("{\"type\":\"watch_cleanup_error\",\"message\":"+smbd::json(error.what())+'}');
+            smbd::diagnostic_record("{\"type\":\"watch_cleanup_error\",\"message\":"+smbd::json(smbd::error_text(error))+'}');
         }
     }
 };
@@ -155,10 +155,12 @@ int run(int argc,char** argv,bool restarting=false) {
         } else throw std::runtime_error("Usage: smbd [--hidden] [--mute] [--frames COUNT] [--seconds COUNT] [--input TIMELINE.txt] [--stop-after-input] [--capture FRAME.png] [--capture-frame NEW_DIRECTORY] [--capture-at TICK] [--report OUTPUT.json] [--restart-at FRAME] [--trace-calls OUTPUT.json] [--performance NEW_DIRECTORY] [--performance-at TICK] [--performance-frames COUNT] [--benchmark-ticks COUNT] [--motion-report NEW.json] [--motion-at TICK] [--motion-frames COUNT] [--settings PATH] [--settings-capture NEW_DIRECTORY] [--storage DIRECTORY] [--xbe FILE] [--disc ISO] [--watch-write ADDRESS (up to 4)] [--motion-watch ADDRESS[:BYTES] (up to 16)]");
     }
     if(motion_frames>4096) throw std::runtime_error("Motion reports are limited to 4096 scene frames");
+    // The first pass already wrote these; a restarted game must not fail on them.
+    if(restarting) {performance_output.clear();motion_report.clear();benchmark_ticks=0;performance_limits_set=false;}
     if(!motion_report.empty() && std::filesystem::exists(motion_report)) throw std::runtime_error("Motion reports require a new file");
     if(stop_after_input && timeline.empty()) throw std::runtime_error("--stop-after-input requires --input");
-    if(benchmark_ticks && (benchmark_ticks>3600 || timeline.empty() || performance_output.empty() || stop_after_input || performance_limits_set))
-        throw std::runtime_error("--benchmark-ticks requires --input and --performance, at most 3600 ticks, and no other performance limits or --stop-after-input");
+    if(benchmark_ticks && (benchmark_ticks>3000 || timeline.empty() || performance_output.empty() || stop_after_input || performance_limits_set))
+        throw std::runtime_error("--benchmark-ticks requires --input and --performance, at most 3000 ticks, and no other performance limits or --stop-after-input");
     if(capture_at_set && frame_capture.empty()) throw std::runtime_error("--capture-at requires --capture-frame");
     if(performance_limits_set && performance_output.empty()) throw std::runtime_error("Performance limits require --performance DIRECTORY");
     if(!performance_output.empty() && std::filesystem::exists(performance_output)) throw std::runtime_error("Use a fresh performance capture directory");
@@ -171,7 +173,7 @@ int run(int argc,char** argv,bool restarting=false) {
         }
     };
     smbd::Settings settings(root);std::string settings_error;
-    try {settings.load(settings_path);} catch(const std::exception& error) {settings_error=error.what();}
+    try {settings.load(settings_path);} catch(const std::exception& error) {settings_error=smbd::error_text(error);}
     if(!executable_override.empty()) smbd::copy_text(settings.executable.data(),settings.executable.size(),smbd::path_text(std::filesystem::absolute(executable_override)));
     if(!disc_override.empty()) smbd::copy_text(settings.disc.data(),settings.disc.size(),smbd::path_text(std::filesystem::absolute(disc_override)));
     if(!timeline.empty() && !SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,"1",SDL_HINT_OVERRIDE))
@@ -194,8 +196,8 @@ int run(int argc,char** argv,bool restarting=false) {
     try {renderer.enhancements(settings.antialiasing,settings.anisotropy,settings.unlimited_render_distance,settings.upscaled_movies,settings.upscaled_hud);}
     catch(const std::exception& error) {
         settings.antialiasing=0;renderer.enhancements(0,settings.anisotropy,settings.unlimited_render_distance,settings.upscaled_movies,settings.upscaled_hud);
-        settings_error=std::string(error.what())+" Antialiasing has been set to Off.";
-        try {settings.save(settings_path);} catch(const std::exception& save_error) {settings_error+=' ';settings_error+=save_error.what();}
+        settings_error=std::string(smbd::error_text(error))+" Antialiasing has been set to Off.";
+        try {settings.save(settings_path);} catch(const std::exception& save_error) {settings_error+=' ';settings_error+=smbd::error_text(save_error);}
     }
     renderer.aspect_ratio(settings.display_aspect());
     renderer.attach_window(window.get());
@@ -238,9 +240,9 @@ int run(int argc,char** argv,bool restarting=false) {
                 settings.resolution,settings.antialiasing,settings.anisotropy,active_aspect,active_unlimited_render_distance,settings.upscaled_movies,settings.upscaled_hud,running!=nullptr));
         } catch(const std::exception& error) {
             settings=applied_settings();
-            ui.message("Could not apply graphics settings: "+std::string(error.what()));
+            ui.message("Could not apply graphics settings: "+std::string(smbd::error_text(error)));
             ui.category=6;ui.visible=true;
-            try {settings.save(settings_path);} catch(const std::exception& save_error) {ui.message(save_error.what());}
+            try {settings.save(settings_path);} catch(const std::exception& save_error) {ui.message(smbd::error_text(save_error));}
         }
     };
     // Prepare the UI shaders/font atlas before gameplay or performance recording.
@@ -307,7 +309,7 @@ int run(int argc,char** argv,bool restarting=false) {
         pace_launcher();renderer.present(settings.vsync);
         if(ui.launch) {
             ui.launch=false;
-            try {settings.validate();break;} catch(const std::exception& error) {ui.file_message(error.what());}
+            try {settings.validate();break;} catch(const std::exception& error) {ui.file_message(smbd::error_text(error));}
         }
     }
     if(ui.quit) return 0;
@@ -378,7 +380,7 @@ int run(int argc,char** argv,bool restarting=false) {
             ui.message("Performance saved: "+smbd::path_text(directory));
             smbd::diagnostic_record("{\"type\":\"performance_saved\",\"directory\":"+smbd::json(smbd::path_text(directory))+'}');
         } catch(const std::exception& error) {
-            performance.stop();performance_error=error.what();
+            performance.stop();performance_error=smbd::error_text(error);
             ui.message(performance_error);
         }
         renderer.performance(nullptr,frames+1);
@@ -407,10 +409,10 @@ int run(int argc,char** argv,bool restarting=false) {
             smbd::diagnostic_record("{\"type\":\"frame_capture_requested\",\"directory\":"+smbd::json(smbd::path_text(running->capture_status().directory))+'}');
             ui.message("Capturing frame: "+smbd::path_text(directory));
         } catch(const std::exception& error) {
-            running->cancel_capture(error.what());pending_window_capture.clear();
-            window_capture_error=error.what();
+            running->cancel_capture(smbd::error_text(error));pending_window_capture.clear();
+            window_capture_error=smbd::error_text(error);
             ui.message(window_capture_error);
-            smbd::diagnostic_record("{\"type\":\"frame_capture_request_error\",\"message\":"+smbd::json(error.what())+'}');
+            smbd::diagnostic_record("{\"type\":\"frame_capture_request_error\",\"message\":"+smbd::json(smbd::error_text(error))+'}');
         }
     };
     const auto display_frame=[&](bool synchronized=false) {
@@ -435,10 +437,10 @@ int run(int argc,char** argv,bool restarting=false) {
                 const auto& status=running->capture_status();
                 ui.message("Capture saved"+std::string(status.truncated?" (size limit reached): ":": ")+smbd::path_text(status.directory));
             } catch(const std::exception& error) {
-                window_capture_error=error.what();
+                window_capture_error=smbd::error_text(error);
                 ui.message("Window capture failed: "+window_capture_error);
-                smbd::diagnostic_record("{\"type\":\"window_capture_error\",\"message\":"+smbd::json(error.what())+'}');
-                try {smbd::write_text(pending_window_capture.parent_path()/"window-error.json","{\"error\":"+smbd::json(error.what())+"}\n",false);} catch(...) {}
+                smbd::diagnostic_record("{\"type\":\"window_capture_error\",\"message\":"+smbd::json(smbd::error_text(error))+'}');
+                try {smbd::write_text(pending_window_capture.parent_path()/"window-error.json","{\"error\":"+smbd::json(smbd::error_text(error))+"}\n",false);} catch(...) {}
             }
             pending_window_capture.clear();
         }
@@ -482,7 +484,7 @@ int run(int argc,char** argv,bool restarting=false) {
         if(!stage_names_loaded) {
             stage_names_loaded=true;
             try {stage_names=smbd::load_stage_names(settings.disc_path());}
-            catch(const std::exception& error) {ui.message(std::string("Discord stage names are unavailable: ")+error.what());}
+            catch(const std::exception& error) {ui.message(std::string("Discord stage names are unavailable: ")+smbd::error_text(error));}
         }
         const auto activity=smbd::read_game_activity(ram);
         if(shared_activity==activity) return;
@@ -667,7 +669,7 @@ int run(int argc,char** argv,bool restarting=false) {
             pace_launcher();renderer.present(settings.vsync);
             if(ui.launch || ui.restart) return 4;
         }
-        return 0;
+        return 3;
     }
     std::cout << "{\"boundary\":" << smbd::json(result.boundary) << ",\"eip\":" << smbd::json(smbd::hex32(result.cpu.eip))
               << ",\"frames\":" << result.frames << ",\"draws\":" << result.draws
@@ -704,15 +706,15 @@ int game_main(int argc,char** argv) {
 #endif
     try {bool restarting=false;for(;;) {const int result=run(argc,argv,restarting);if(result!=4) return result;restarting=true;}}
     catch(const std::exception& error) {
-        smbd::diagnostic_record("{\"type\":\"error\",\"message\":"+smbd::json(error.what())+'}');
-        std::cerr << error.what() << '\n';
+        smbd::diagnostic_record("{\"type\":\"error\",\"message\":"+smbd::json(smbd::error_text(error))+'}');
+        std::cerr << smbd::error_text(error) << '\n';
 #ifdef _WIN32
         const bool show_error=_fileno(stderr)<0;
 #else
         const bool show_error=!isatty(STDERR_FILENO);
 #endif
         if(argc==1 && show_error) {
-            auto message=std::string(error.what());
+            auto message=std::string(smbd::error_text(error));
             if(!smbd::diagnostic_log().empty()) message+="\n\nDetails saved: "+smbd::path_text(smbd::diagnostic_log());
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"Super Monkey Ball Deluxe",message.c_str(),nullptr);
         }

@@ -130,7 +130,7 @@ fs::path installation_root(const fs::path& chosen) {
 }
 bool empty_installation_folder(const fs::path& root) {
     for(const auto& item:fs::directory_iterator(root))
-        if(item.is_symlink() || !item.is_directory() || !smbd::install_staging(item.path())) return false;
+        if(!smbd::retained_folder(root,item.path()) && (item.is_symlink() || !item.is_directory() || !smbd::install_staging(item.path()))) return false;
     return true;
 }
 struct SetupLock {
@@ -346,6 +346,8 @@ void write_manifest(const fs::path& path,const std::set<fs::path>& files) {
 void install(const fs::path& source,const fs::path& chosen,bool copy_disc,std::optional<bool> desktop,bool registration) {
     const auto iso=fs::absolute(expand(smbd::path_text(source)));
     const auto root=installation_root(chosen);
+    // GNOME and other GLib desktops hide menu entries whose program path has one.
+    if(registration && smbd::path_text(root).contains('%')) throw std::runtime_error("Choose a folder without a % sign in its path.");
     if(fs::exists(root) && !fs::is_directory(root)) throw std::runtime_error("Choose a folder for the game, not a file.");
     report(1,0,"Checking your game image");smbd::verify_install_disc(iso);cancellation();report(1,100,"Game image verified");
     fs::create_directories(root);
@@ -399,6 +401,7 @@ void install(const fs::path& source,const fs::path& chosen,bool copy_disc,std::o
     std::vector<fs::path> files(recorded.begin(),recorded.end());
     files.push_back("data/local/settings.cfg");cancellation();
     if(game_running(root)) throw std::runtime_error("Close the game and its diagnostics, then try installing again.");
+    smbd::refresh_install_settings(preferences,staging/"data/local/settings.cfg",iso,copy_disc);
     report(4,0,"Finishing installation");
     const auto move=[](const fs::path& from,const fs::path& to) {
         if(rename(from.c_str(),to.c_str())!=0) system_error("Cannot finish installing application files");

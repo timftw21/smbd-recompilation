@@ -24,6 +24,7 @@ struct Instruction {
     std::optional<std::uint32_t> guard_owner;
     bool native_zero_source=false;
     bool tail_dispatch=false;
+    bool debug_print=false;
     std::optional<std::uint32_t> target() const;
     std::string report() const;
 };

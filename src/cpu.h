@@ -46,6 +46,7 @@ struct KernelServices {
     std::uint32_t (*read_port)(void*,std::uint16_t,unsigned) = nullptr;
     void (*write_port)(void*,std::uint16_t,unsigned,std::uint32_t) = nullptr;
     void (*publish_memory)(void*) = nullptr;
+    void (*debug_print)(void*,std::string_view) = nullptr;
 };
 struct GuestClock {
     void* context = nullptr;
@@ -104,6 +105,8 @@ inline void checkpoint(Cpu& cpu, std::uint32_t address) {
 void invoke_native(Cpu& cpu, Memory& memory, std::uint32_t address);
 std::uint32_t read_port(Cpu&,std::uint16_t,unsigned);
 void write_port(Cpu&,std::uint16_t,unsigned,std::uint32_t);
+// INT 2Dh with EAX=1 prints the counted string in ECX, then resumes.
+void debug_print(Cpu&,Memory&,std::uint32_t resume);
 
 class GuestTrap : public std::runtime_error {
 public:

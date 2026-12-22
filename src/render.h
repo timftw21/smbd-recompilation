@@ -57,6 +57,7 @@ struct Vertex {
 using ScissorRect=std::array<std::int32_t,4>;
 struct RenderState {
     std::uint32_t primitive = 5;
+    float line_width = 1; // Guest pixels, for primitives 2 to 4.
     bool blend = false, depth_test = false, depth_write = false;
     bool alpha_test = false, cull = false, front_ccw = false;
     std::uint32_t depth_function = 0x0203, alpha_function = 0x0207, alpha_reference = 0;

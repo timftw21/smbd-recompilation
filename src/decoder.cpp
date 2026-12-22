@@ -1636,6 +1636,23 @@ Instruction Decoder::decode(Xbe& image, std::uint32_t address) {
         throw std::runtime_error("Invalid or truncated x86 instruction at " + hex32(address) +
                                  " [" + hex_bytes(Bytes(result.bytes).first(count)) + ']');
     ++decoded_count_;
+    // Zydis lists the memory operands of SCAS and CMPS without their index updates.
+    if(result.decoded.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT) {
+        const bool compare=result.decoded.opcode==0xA6 || result.decoded.opcode==0xA7,
+            scan=result.decoded.opcode==0xAE || result.decoded.opcode==0xAF;
+        const auto updates=[&](ZydisRegister reg) {
+            const auto first=result.operands.begin(),last=first+result.decoded.operand_count;
+            if(std::any_of(first,last,[&](const auto& operand) {return operand.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                operand.reg.value==reg && (operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE);})) return;
+            if(result.decoded.operand_count==result.operands.size()) throw std::runtime_error("Instruction operand list is full");
+            auto& operand=result.operands[result.decoded.operand_count];operand={};
+            operand.id=result.decoded.operand_count++;operand.type=ZYDIS_OPERAND_TYPE_REGISTER;
+            operand.visibility=ZYDIS_OPERAND_VISIBILITY_HIDDEN;operand.actions=ZYDIS_OPERAND_ACTION_READWRITE;
+            operand.size=32;operand.reg.value=reg;
+        };
+        if(compare) updates(ZYDIS_REGISTER_ESI);
+        if(compare || scan) updates(ZYDIS_REGISTER_EDI);
+    }
     std::array<char, 256> text{};
     if (!ZYAN_SUCCESS(ZydisFormatterFormatInstruction(&formatter_, &result.decoded, result.operands.data(),
                         result.decoded.operand_count_visible, text.data(), text.size(), address, nullptr)))
@@ -1731,6 +1748,7 @@ Function recover(Xbe& image, std::uint32_t address, std::uint32_t instruction_bu
     std::unordered_set<std::uint32_t> scheduled{address};
     Function function{address};
     std::map<std::uint32_t, TableGuard> guards;
+    std::set<std::uint32_t> reconsider;
     const auto schedule = [&](std::uint32_t target) {
         image.code_section(target);
         if (scheduled.insert(target).second) pending.push_back(target);
@@ -1740,6 +1758,14 @@ Function recover(Xbe& image, std::uint32_t address, std::uint32_t instruction_bu
         const auto pc = pending.front();
         pending.pop_front();
         auto instruction = decoder.decode(image, pc);
+        // MOV EAX,1 / INT 2Dh / INT3 is a kernel debug print. The kernel skips the
+        // breakpoint and resumes after it, so treat the pair as one ordinary step.
+        if (instruction.decoded.mnemonic == ZYDIS_MNEMONIC_INT && pc >= 5 &&
+            hex_bytes(image.data(pc - 5, 8)) == "B801000000CD2DCC") {
+            instruction.debug_print = true;
+            instruction.decoded.length = 3;
+            instruction.decoded.meta.category = ZYDIS_CATEGORY_SYSTEM;
+        }
         const auto next = pc + instruction.decoded.length;
         const auto after = function.instructions.lower_bound(pc);
         if ((after != function.instructions.end() && after->first < next) ||
@@ -1808,6 +1834,8 @@ Function recover(Xbe& image, std::uint32_t address, std::uint32_t instruction_bu
     if(!pending.empty()) break;
     const auto tables=bounded_tables(image,function);
     for(const auto& [pc,targets]:tables) {
+        // Cases found from here on can widen the index range; check it again below.
+        reconsider.insert(pc);
         function.instructions.at(pc).jump_targets=targets;
         for(auto target:targets) {schedule(target);function.edges.push_back({pc,"table-jump",target});}
     }
@@ -1815,7 +1843,6 @@ Function recover(Xbe& image, std::uint32_t address, std::uint32_t instruction_bu
     function.budget_exhausted = !pending.empty();
     // Every path to the table must execute its bounds comparison and branch.
     // Case entries or other branches into the middle invalidate that proof.
-    std::set<std::uint32_t> reconsider;
     for (const auto& [pc, guard] : guards) for (const auto& edge : function.edges)
         if (edge.to && (edge.kind == "jump" || edge.kind == "conditional" || edge.kind == "table-jump") &&
             *edge.to > guard.begin && *edge.to <= pc) {reconsider.insert(pc);break;}

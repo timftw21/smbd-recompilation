@@ -80,8 +80,10 @@ std::filesystem::path folder_path(const std::filesystem::path& value) {
     while(!path.has_filename() && path!=path.root_path()) path=path.parent_path();
     return path;
 }
+// A redirected folder can be registered but absent, such as an offline OneDrive
+// or network desktop. Its path is still useful for finding old shortcuts.
 std::filesystem::path known_folder(REFKNOWNFOLDERID id) {
-    PWSTR value=nullptr;checked_hr(SHGetKnownFolderPath(id,0,nullptr,&value),"Cannot locate your user folders");
+    PWSTR value=nullptr;checked_hr(SHGetKnownFolderPath(id,KF_FLAG_DONT_VERIFY,nullptr,&value),"Cannot locate your user folders");
     std::filesystem::path path(value);CoTaskMemFree(value);return path;
 }
 smbd::Bytes resource(unsigned id) {
@@ -103,8 +105,13 @@ void cancellation() {if(state.cancel.load()) throw std::runtime_error("Installat
 struct SetupLock {
     HANDLE handle=INVALID_HANDLE_VALUE;
     explicit SetupLock(const std::filesystem::path& root) {
-        handle=CreateFileW((root/".setup-lock").c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,CREATE_NEW,
-            FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
+        // Exclusive sharing is the lock. A crash can leave the empty file behind,
+        // so its presence alone does not mean that another setup is running.
+        const auto path=root/".setup-lock";std::error_code error;
+        if(const auto size=std::filesystem::file_size(path,error);!error && size)
+            throw std::runtime_error("The folder contains an unrelated .setup-lock file. Move it and try again.");
+        handle=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_ALWAYS,
+            FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
         if(handle==INVALID_HANDLE_VALUE) throw std::runtime_error("Another setup may be using this folder. Close it and try again.");
     }
     ~SetupLock() {CloseHandle(handle);}
@@ -203,11 +210,9 @@ void remove_registered_shortcut(const std::filesystem::path& path,const std::fil
 void register_install(const std::filesystem::path& root,std::optional<bool> desktop) {
     checked_hr(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED),"Cannot initialize shortcuts");
     struct Com {~Com(){CoUninitialize();}} com;
-    shortcut(known_folder(FOLDERID_Programs)/L"Super Monkey Ball Deluxe.lnk",root);
     const auto desktop_link=known_folder(FOLDERID_Desktop)/L"Super Monkey Ball Deluxe.lnk";
     if(!desktop) desktop=shortcut_targets(desktop_link,root);
-    if(*desktop) shortcut(desktop_link,root);
-    else remove_registered_shortcut(desktop_link,root);
+    // Register first, so a failed shortcut still leaves a removable installation.
     HKEY key=nullptr;const auto status=RegCreateKeyExW(HKEY_CURRENT_USER,registry,0,nullptr,0,KEY_SET_VALUE,nullptr,&key,nullptr);
     if(status!=ERROR_SUCCESS) {SetLastError(status);checked(false,"Cannot register the uninstaller");}
     struct Key {HKEY key;~Key(){RegCloseKey(key);}} guard{key};
@@ -221,6 +226,9 @@ void register_install(const std::filesystem::path& root,std::optional<bool> desk
     RegSetValueExW(key,L"NoRepair",0,REG_DWORD,reinterpret_cast<const BYTE*>(&one),sizeof(one));
     const DWORD desktop_value=*desktop?1:0;
     RegSetValueExW(key,L"DesktopShortcut",0,REG_DWORD,reinterpret_cast<const BYTE*>(&desktop_value),sizeof(desktop_value));
+    shortcut(known_folder(FOLDERID_Programs)/L"Super Monkey Ball Deluxe.lnk",root);
+    if(*desktop) shortcut(desktop_link,root);
+    else remove_registered_shortcut(desktop_link,root);
 }
 constexpr std::string_view uninstall_prefix="smbd-uninstall-";
 void remove_uninstaller_copy(const std::filesystem::path& folder) {
@@ -253,7 +261,8 @@ bool same_path(const std::filesystem::path& a,const std::filesystem::path& b) {
 bool linked(const std::filesystem::path& path) {return !same_path(std::filesystem::weakly_canonical(path),path);}
 bool empty_installation_folder(const std::filesystem::path& root) {
     for(const auto& item:std::filesystem::directory_iterator(root)) {
-        if(item.path().filename()==".setup-lock") continue; // Opened exclusively with CREATE_NEW.
+        if(item.path().filename()==".setup-lock") continue; // Held exclusively by this setup.
+        if(smbd::retained_folder(root,item.path())) continue;
         if(!item.is_directory() || linked(item.path()) || !smbd::install_staging(item.path())) return false;
     }
     return true;
@@ -327,6 +336,8 @@ void install(const std::filesystem::path& iso,const std::filesystem::path& chose
     }
     smbd::install_game_files(iso,staging,copy_disc,[](unsigned percent,std::string_view phase){report(3,percent,phase);},&state.cancel);
     checked(CopyFileW(module_path().c_str(),(staging/"Uninstall.exe").c_str(),TRUE)!=FALSE,"Cannot prepare the uninstaller");
+    // A read-only download would otherwise block every later update and uninstall.
+    checked(SetFileAttributesW((staging/"Uninstall.exe").c_str(),FILE_ATTRIBUTE_NORMAL)!=FALSE,"Cannot prepare the uninstaller");
     std::set<std::filesystem::path> recorded;for(const auto& entry:entries) recorded.insert(entry.path);
     recorded.insert("Uninstall.exe");recorded.insert("data/local/default.xbe");
     if(copy_disc || previous_files.contains("data/local/game.iso")) recorded.insert("data/local/game.iso");
@@ -343,6 +354,7 @@ void install(const std::filesystem::path& iso,const std::filesystem::path& chose
         if(handle==INVALID_HANDLE_VALUE) throw std::runtime_error("Close the game and its diagnostics, then try installing again.");
         CloseHandle(handle);
     }
+    smbd::refresh_install_settings(preferences,staging/"data/local/settings.cfg",iso,copy_disc);
     report(4,0,"Finishing installation");
     const auto move=[&](const std::filesystem::path& from,const std::filesystem::path& to) {
         checked(MoveFileExW(from.c_str(),to.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=FALSE,"Cannot finish installing application files");
@@ -390,11 +402,15 @@ void uninstall(const std::filesystem::path& chosen) {
         std::error_code error;std::filesystem::remove(root/file,error);
         if(error) throw std::runtime_error("Close the game before uninstalling. Could not remove "+smbd::path_text(file));
     }
-    std::filesystem::remove(path);
     const auto initialized=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     if(SUCCEEDED(initialized)) {
-        remove_registered_shortcut(known_folder(FOLDERID_Programs)/L"Super Monkey Ball Deluxe.lnk",root);
-        remove_registered_shortcut(known_folder(FOLDERID_Desktop)/L"Super Monkey Ball Deluxe.lnk",root);CoUninitialize();
+        // An unavailable folder must not stop the rest of the uninstall.
+        for(const auto& folder:{FOLDERID_Programs,FOLDERID_Desktop}) try {
+            remove_registered_shortcut(known_folder(folder)/L"Super Monkey Ball Deluxe.lnk",root);
+        } catch(const std::exception& error) {
+            smbd::diagnostic_record("{\"type\":\"shortcut_cleanup_error\",\"message\":"+smbd::json(smbd::error_text(error))+'}');
+        }
+        CoUninitialize();
     }
     HKEY key=nullptr;
     if(RegOpenKeyExW(HKEY_CURRENT_USER,registry,0,KEY_QUERY_VALUE,&key)==ERROR_SUCCESS) {
@@ -402,6 +418,8 @@ void uninstall(const std::filesystem::path& chosen) {
         const auto status=RegGetValueW(key,nullptr,L"InstallLocation",RRF_RT_REG_SZ,nullptr,location.data(),&size);RegCloseKey(key);
         if(status==ERROR_SUCCESS && same_path(location.data(),root)) RegDeleteTreeW(HKEY_CURRENT_USER,registry);
     }
+    // The manifest permits a retry, so remove it after everything it describes.
+    std::filesystem::remove(path);
     // Remove now-empty application folders, deepest first; saves keep data\ in place.
     std::set<std::filesystem::path,std::greater<>> folders;
     for(const auto& file:files) for(auto parent=file.parent_path();!parent.empty();parent=parent.parent_path()) folders.insert(parent);
@@ -503,8 +521,8 @@ void start() {
             if(uninstalling) uninstall(destination);else install(iso,destination,copy,desktop,true);
             std::lock_guard lock(state.mutex);state.complete=true;++state.revision;
         } catch(const std::exception& error) {
-            smbd::diagnostic_record("{\"type\":\"install_error\",\"message\":"+smbd::json(error.what())+'}');
-            std::lock_guard lock(state.mutex);state.error=smbd::wide(error.what());state.phase=L"Setup did not finish. You can correct the problem and try again.";++state.revision;
+            smbd::diagnostic_record("{\"type\":\"install_error\",\"message\":"+smbd::json(smbd::error_text(error))+'}');
+            std::lock_guard lock(state.mutex);state.error=smbd::wide(smbd::error_text(error));state.phase=L"Setup did not finish. You can correct the problem and try again.";++state.revision;
         }
         std::lock_guard lock(state.mutex);state.running=false;++state.revision;
     });
@@ -608,7 +626,7 @@ LRESULT CALLBACK procedure(HWND handle,UINT message,WPARAM wparam,LPARAM lparam)
             DestroyWindow(handle);return 0;
         }
         if(message==WM_DESTROY) {PostQuitMessage(0);return 0;}
-    } catch(const std::exception& error) {std::lock_guard lock(state.mutex);state.error=smbd::wide(error.what());++state.revision;invalidate_status(handle);return 0;}
+    } catch(const std::exception& error) {std::lock_guard lock(state.mutex);state.error=smbd::wide(smbd::error_text(error));++state.revision;invalidate_status(handle);return 0;}
     return DefWindowProcW(handle,message,wparam,lparam);
 }
 void capture_preview(const std::filesystem::path& path) {
@@ -749,8 +767,8 @@ int wmain(int argc,wchar_t** argv) {
         } else if(!arguments.empty()) throw std::runtime_error("Unknown installer arguments");
         return wizard();
     } catch(const std::exception& error) {
-        smbd::diagnostic_record("{\"type\":\"install_error\",\"message\":"+smbd::json(error.what())+'}');
-        if(interactive) MessageBoxW(nullptr,smbd::wide(error.what()).c_str(),title,MB_OK|MB_ICONERROR);
+        smbd::diagnostic_record("{\"type\":\"install_error\",\"message\":"+smbd::json(smbd::error_text(error))+'}');
+        if(interactive) MessageBoxW(nullptr,smbd::wide(smbd::error_text(error)).c_str(),title,MB_OK|MB_ICONERROR);
         return 1;
     }
 }

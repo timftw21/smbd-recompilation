@@ -35,6 +35,13 @@ public:
         if(rate_ && next_<=now) {next_=now;remainder_=0;advance(now);}
     }
     Time next() const {return next_;}
+    // Keep ordinary overdue ticks, but do not replay a long stall such as a
+    // window drag at high speed. The original simply waits for the next frame.
+    static constexpr unsigned backlog_ticks=6; // 0.1 seconds of 60 Hz rules.
+    void limit_backlog(Time now) {
+        const auto limit=std::chrono::nanoseconds(backlog_ticks*1000000000ULL/60);
+        if(rate_ && now-next_>limit) {next_=now-limit;remainder_=0;}
+    }
     void discard_overrun(Time now) {
         if(rate_ && now-next_>std::chrono::nanoseconds(1000000000U/rate_)) {next_=now;remainder_=0;}
     }

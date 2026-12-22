@@ -56,7 +56,8 @@ std::vector<std::int16_t> decode_adx_loop(std::span<const std::byte> adx,std::ui
         const auto packed=byte(block+2+(i%32)/2);
         int nibble=(i&1)?packed&15:packed>>4;
         if(nibble>7) nibble-=16;
-        const int sample=std::clamp(nibble*be16(block)+((first*previous+second*older)>>12),-32768,32767);
+        // The game's decoder masks the block scale and adds one (2D9432..2D943E).
+        const int sample=std::clamp(nibble*((be16(block)&0x1FFF)+1)+((first*previous+second*older)>>12),-32768,32767);
         older=previous;previous=sample;pcm[i]=static_cast<std::int16_t>(sample);
     }
     return pcm;

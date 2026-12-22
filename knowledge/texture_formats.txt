@@ -99,7 +99,11 @@ with texture shader mode 06 unsupported. This is BUMPENVMAP, a dependent
 texture lookup, rather than an unresolved CPU call or failed allocation.
 
 The shared GPU state decoder now reads the four matrix words at
-1B28 + stage*40, ordered M00/M01/M10/M11. Mode 06 takes the earlier
+1B28 + stage*40, ordered M00/M01/M11/M10. The original note and decoder had
+the last pair reversed until 2026-12-21, which smeared World 4's water along one
+axis. The game's setter 204A0 sends its third float to state 19h (1B34) and its
+fourth to 18h (1B30), and xemu's SET_TEXTURE_SET_BUMP_ENV_MAT swaps the same pair.
+The game's seven inspected matrices are all diagonal. Mode 06 takes the earlier
 stage's blue/green channels as signed byte offsets, transforms them by
 the matrix, then offsets this stage's unprojected texture coordinates.
 Matrix offsets for linear textures are normalized by the image dimensions

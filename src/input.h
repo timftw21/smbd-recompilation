@@ -60,6 +60,8 @@ private:
     struct Rumble {std::uint16_t low=0,high=0;std::uint64_t renew=0;};
     std::array<Rumble,4> rumble_{};
     std::array<GamepadState,4> states_{};
+    struct Held {std::uint32_t buttons=0,analog=0;};
+    std::array<Held,4> held_{};
     std::uint64_t updated_=0;
     std::uint32_t device_id_=0;
     ControlBindings bindings_=default_bindings();

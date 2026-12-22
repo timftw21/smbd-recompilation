@@ -10,7 +10,7 @@ enum class ShaderKind : unsigned {
     color,modulate2d,modulate_cube,modulate3d,fxaa,copy_multisample,copy_multisample_stencil,copy_multisample_color,
     resample_target,resample_stencil,resample_multisample,resample_multisample_stencil,
     movie_upscale,movie_sharpen,movie_chroma,
-    interface_classify,interface_bleed,interface_conv_first,interface_conv,interface_compose,interface_filter,count
+    interface_classify,interface_bleed,interface_conv_first,interface_conv,interface_compose,interface_filter,wide_line,count
 };
 struct ShaderBinary {Bytes bytes;bool compiled=false;};
 struct StaticVertex {VertexProgram program;bool launch=false;};

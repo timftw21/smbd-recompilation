@@ -29,7 +29,7 @@ constexpr DWORD GENERIC_READ=0x80000000,GENERIC_WRITE=0x40000000,GENERIC_ALL=0x1
     FILE_ATTRIBUTE_REPARSE_POINT=0x400,FILE_FLAG_WRITE_THROUGH=0x80000000,FILE_FLAG_OVERLAPPED=0x40000000,
     FILE_FLAG_NO_BUFFERING=0x20000000,FILE_FLAG_RANDOM_ACCESS=0x10000000,FILE_FLAG_SEQUENTIAL_SCAN=0x08000000,
     FILE_FLAG_DELETE_ON_CLOSE=0x04000000,FILE_FLAG_BACKUP_SEMANTICS=0x02000000,FILE_FLAG_OPEN_REPARSE_POINT=0x00200000,
-    FILE_BEGIN=0,REG_DWORD=4,FIBER_FLAG_FLOAT_SWITCH=1;
+    FILE_BEGIN=0,REG_BINARY=3,REG_DWORD=4,FIBER_FLAG_FLOAT_SWITCH=1;
 constexpr DWORD PAGE_NOACCESS=1,PAGE_READONLY=2,PAGE_READWRITE=4,PAGE_WRITECOPY=8,
     PAGE_EXECUTE=0x10,PAGE_EXECUTE_READ=0x20,PAGE_EXECUTE_READWRITE=0x40,PAGE_EXECUTE_WRITECOPY=0x80,
     PAGE_GUARD=0x100,PAGE_NOCACHE=0x200,PAGE_WRITECOMBINE=0x400;
@@ -89,12 +89,20 @@ inline bool decommit_virtual_pages(std::byte* address,std::size_t size) {
     return VirtualFree(address,size,MEM_DECOMMIT)!=0;
 }
 inline void release_virtual_pages(std::byte* address,std::size_t) {VirtualFree(address,0,MEM_RELEASE);}
+// Minutes to subtract from UTC for local time, with daylight saving applied.
+inline std::int32_t local_time_bias() {
+    TIME_ZONE_INFORMATION zone{};
+    const auto state=GetTimeZoneInformation(&zone);
+    if(state==TIME_ZONE_ID_INVALID) return 0;
+    return zone.Bias+(state==TIME_ZONE_ID_DAYLIGHT?zone.DaylightBias:state==TIME_ZONE_ID_STANDARD?zone.StandardBias:0);
+}
 #else
 std::filesystem::path executable_path();
 std::uint32_t ethernet_status();
 std::uint32_t dos_error(std::uint32_t status);
 bool file_write_through(HANDLE);
 void random_bytes(void*,std::size_t);
+std::int32_t local_time_bias();
 std::byte* reserve_virtual_pages(std::size_t);
 bool commit_virtual_pages(std::byte*,std::size_t);
 bool decommit_virtual_pages(std::byte*,std::size_t);

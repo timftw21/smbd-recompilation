@@ -5,6 +5,7 @@
 #include <Windows.h>
 #include <algorithm>
 #include <format>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 
@@ -117,6 +118,18 @@ LONG WINAPI fatal(EXCEPTION_POINTERS* exception) {
     if(log_file!=INVALID_HANDLE_VALUE) FlushFileBuffers(log_file);
     return EXCEPTION_EXECUTE_HANDLER;
 }
+// std::terminate and abort leave without raising a structured exception.
+void aborted(int) {
+    if(InterlockedExchange(&handling_fault,1)) return;
+    const auto cpu=snapshot();char text[256];
+    const auto length=std::snprintf(text,sizeof(text),"{\"type\":\"native_abort\",\"thread\":%lu,\"guest_available\":%s,\"guest_eip\":\"0x%08X\",\"flags\":\"0x%08X\"}\n",
+        GetCurrentThreadId(),cpu.valid?"true":"false",cpu.eip,cpu.flags);
+    append({text,static_cast<std::size_t>(length)});
+    if(log_file!=INVALID_HANDLE_VALUE) FlushFileBuffers(log_file);
+}
+}
+void reserve_diagnostic_stack() noexcept {
+    ULONG bytes=64*1024;SetThreadStackGuarantee(&bytes);
 }
 void initialize_diagnostics() noexcept {
     try {
@@ -134,7 +147,8 @@ void initialize_diagnostics(const std::filesystem::path& directory) noexcept {
             time.wYear,time.wMonth,time.wDay,time.wHour,time.wMinute,time.wSecond,GetCurrentProcessId());
         log_file=CreateFileW(log_path.c_str(),FILE_APPEND_DATA,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
         if(log_file==INVALID_HANDLE_VALUE) return;
-        main_thread=GetCurrentThreadId();SetUnhandledExceptionFilter(fatal);std::atexit(shutdown);
+        main_thread=GetCurrentThreadId();SetUnhandledExceptionFilter(fatal);std::signal(SIGABRT,aborted);std::atexit(shutdown);
+        reserve_diagnostic_stack();
         SetErrorMode(GetErrorMode()|SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
         diagnostic_record(std::format("{{\"type\":\"session_start\",\"pid\":{},\"utc\":\"{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z\",\"target_sha256\":{},\"command\":{}}}",
             GetCurrentProcessId(),time.wYear,time.wMonth,time.wDay,time.wHour,time.wMinute,time.wSecond,json(target::sha256),json(utf8(GetCommandLineW()))));
