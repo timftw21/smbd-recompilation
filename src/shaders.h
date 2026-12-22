@@ -20,7 +20,7 @@ std::span<const StaticVertex> static_vertex_shaders();
 ID3D10Blob* shader_blob(ShaderKind);
 std::string shader_source(ShaderKind);
 const char* shader_profile(ShaderKind);
-std::string compile_shaders(const std::filesystem::path& xbe,const std::filesystem::path& output,bool replace);
+std::string compile_shaders(const std::filesystem::path& xbe,const std::filesystem::path& output,bool replace,unsigned workers);
 // The verified HUD upscaler checkpoint's float32 tensors (upscaler_model.h order).
 Bytes upscaler_weights();
 }

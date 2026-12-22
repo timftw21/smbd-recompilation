@@ -8,7 +8,9 @@
 #include <vkd3d_shader.h>
 #endif
 #include <algorithm>
+#include <atomic>
 #include <format>
+#include <future>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -29,7 +31,6 @@ struct Key {
     ShaderKind kind;VertexProgram program{};
     auto operator<=>(const Key&) const = default;
 };
-std::map<Key,std::vector<std::byte>> bytecode;
 std::string source(ShaderKind kind,const VertexProgram* program) {
     if(kind==ShaderKind::vertex || kind==ShaderKind::launch) {
         if(!program) throw std::runtime_error("A vertex shader requires its original program");
@@ -59,10 +60,8 @@ void program(std::ostringstream& output,const StaticVertex& value) {
     output<<"}},0},"<<(value.launch?"true":"false")<<"},\n";
 }
 }
-static ShaderBinary compile_binary(ShaderKind kind,const VertexProgram* program=nullptr) {
-    Key key{kind};if(program) key.program=normalize_vertex_program(*program);
-    if(const auto found=bytecode.find(key);found!=bytecode.end()) return {found->second,false};
-    const auto hlsl=source(kind,program?&key.program:nullptr);
+static std::vector<std::byte> compile_binary(ShaderKind kind,const VertexProgram* program=nullptr) {
+    const auto hlsl=source(kind,program);
 #ifdef _WIN32
     Microsoft::WRL::ComPtr<ID3DBlob> code,errors,compact;
     auto status=D3DCompile(hlsl.data(),hlsl.size(),"smbd-offline",nullptr,nullptr,"main",shader_profile(kind),
@@ -95,18 +94,24 @@ static ShaderBinary compile_binary(ShaderKind kind,const VertexProgram* program=
     const auto* data=static_cast<const std::byte*>(output.code.code);
     const auto size=output.code.size;
 #endif
-    auto [stored,inserted]=bytecode.emplace(std::move(key),std::vector(data,data+size));
-    return {stored->second,inserted};
+    return {data,data+size};
 }
 #ifndef SMBD_COMPILED_SHADERS
-ShaderBinary shader_binary(ShaderKind kind,const VertexProgram* program) {return compile_binary(kind,program);}
+ShaderBinary shader_binary(ShaderKind kind,const VertexProgram* program) {
+    static std::map<Key,std::vector<std::byte>> bytecode;
+    Key key{kind};if(program) key.program=normalize_vertex_program(*program);
+    if(const auto found=bytecode.find(key);found!=bytecode.end()) return {found->second,false};
+    auto binary=compile_binary(kind,program?&key.program:nullptr);
+    auto [stored,inserted]=bytecode.emplace(std::move(key),std::move(binary));
+    return {stored->second,inserted};
+}
 std::span<const StaticVertex> static_vertex_shaders() {return {};}
 Bytes upscaler_weights() {
     static const auto model=read_upscaler_model(SMBD_UPSCALER_MODEL);
     return std::as_bytes(std::span(model));
 }
 #endif
-std::string compile_shaders(const std::filesystem::path& executable,const std::filesystem::path& destination,bool replace) {
+std::string compile_shaders(const std::filesystem::path& executable,const std::filesystem::path& destination,bool replace,unsigned workers) {
     Xbe image(executable);if(!image.supported()) throw std::runtime_error("Shader generation requires the verified executable");
     if(destination.extension()!=".cpp") throw std::runtime_error("Shader output must be a .cpp file");
     if(std::filesystem::exists(destination) && std::filesystem::equivalent(destination,executable))
@@ -119,7 +124,6 @@ std::string compile_shaders(const std::filesystem::path& executable,const std::f
         for(unsigned slot=0;slot<count;++slot) for(unsigned word=0;word<4;++word) value.program.tokens[slot][word]=u32(bytes,slot*16+word*4);
         if(!(value.program.tokens[count-1][3]&1)) throw std::runtime_error("Original shader lacks its final marker");
         value.program=normalize_vertex_program(value.program);
-        compile_binary(launch?ShaderKind::launch:ShaderKind::vertex,&value.program);
         if(std::ranges::none_of(vertices,[&](const StaticVertex& prior){return prior.launch==launch && prior.program==value.program;}))
             vertices.push_back(value);
     };
@@ -140,15 +144,30 @@ std::string compile_shaders(const std::filesystem::path& executable,const std::f
     add(image.data(0x00329450,12*16),12,false);
     add(image.data(0x003293A0,11*16),11,false);
     add(image.data(0x003292E0,12*16),12,false);
-    std::ostringstream output;output<<"// Generated ahead of time from the verified XBE and native HLSL.\n#include \"shaders.h\"\n#include <stdexcept>\nnamespace smbd {namespace {\n";
-    std::size_t total=0;unsigned builtins=0;
+    // Compile unique programs into disjoint slots. Only the calling thread
+    // serializes the bank, in the same order regardless of worker count.
+    std::vector<ShaderKind> kinds;
     for(unsigned i=0;i<unsigned(ShaderKind::count);++i) {
-        if(!builtin_shader(ShaderKind(i))) continue;
-        const auto binary=compile_binary(ShaderKind(i));++builtins;total+=binary.bytes.size();array(output,"builtin_"+std::to_string(i),binary.bytes);
+        if(builtin_shader(ShaderKind(i))) kinds.push_back(ShaderKind(i));
     }
-    for(unsigned i=0;i<vertices.size();++i) {
-        const auto& value=vertices[i];const auto binary=compile_binary(value.launch?ShaderKind::launch:ShaderKind::vertex,&value.program);
-        total+=binary.bytes.size();array(output,"vertex_"+std::to_string(i),binary.bytes);
+    const auto builtins=kinds.size();
+    for(const auto& vertex:vertices) kinds.push_back(vertex.launch?ShaderKind::launch:ShaderKind::vertex);
+    std::vector<std::vector<std::byte>> binaries(kinds.size());
+    std::atomic_size_t next=0;
+    const auto compile=[&] {
+        for(auto i=next++;i<kinds.size();i=next++)
+            binaries[i]=compile_binary(kinds[i],i<builtins?nullptr:&vertices[i-builtins].program);
+    };
+    std::vector<std::future<void>> jobs;
+    for(unsigned i=1;i<workers;++i) jobs.push_back(std::async(std::launch::async,compile));
+    compile();
+    for(auto& job:jobs) job.get();
+    std::ostringstream output;output<<"// Generated ahead of time from the verified XBE and native HLSL.\n#include \"shaders.h\"\n#include <stdexcept>\nnamespace smbd {namespace {\n";
+    std::size_t total=0;
+    for(std::size_t i=0;i<binaries.size();++i) {
+        total+=binaries[i].size();
+        const auto name=i<builtins?"builtin_"+std::to_string(unsigned(kinds[i])):"vertex_"+std::to_string(i-builtins);
+        array(output,name,binaries[i]);
     }
     // The unmodified checkpoint is verified and embedded as float32 tensors.
     const auto model=read_upscaler_model(SMBD_UPSCALER_MODEL);

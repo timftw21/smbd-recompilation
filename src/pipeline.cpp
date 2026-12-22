@@ -4,14 +4,20 @@
 #include <charconv>
 #include <cctype>
 #include <fstream>
+#include <future>
 #include <map>
 #include <sstream>
 
 namespace smbd {
 std::string prepare_disc(const std::filesystem::path& image,
-                         const std::filesystem::path& output, DiscExtraction extraction) {
+                         const std::filesystem::path& output, DiscExtraction extraction, unsigned workers) {
     Disc disc(image);
     const auto target_entry = disc.verified_executable();
+    // Independent streams let the sequential image digest run alongside the
+    // per-file checks. Keep extraction and publication in directory order.
+    File source(image);
+    auto image_digest = std::async(workers>1 ? std::launch::async : std::launch::deferred,
+        [&] { return hash(source, 0, source.size()); });
     std::filesystem::create_directories(output);
     std::ostringstream index;
     index << "path\tsector\tbytes\tsha256\n";
@@ -31,19 +37,25 @@ std::string prepare_disc(const std::filesystem::path& image,
             auto& group = extensions[extension];
             ++group.first; group.second += entry.size;
             const bool executable = directory.empty() && extension == ".xbe";
-            const auto digest = disc.sha256(entry);
-            index << path << '\t' << entry.sector << '\t' << entry.size << '\t' << digest << '\n';
             const bool shader=extraction==DiscExtraction::shaders && path.starts_with("media/") && extension==".xvu";
+            std::string digest;
             if (extraction==DiscExtraction::all || executable || shader) {
                 // Build scripts and the installer share this canonical host path.
                 const auto destination = output / (directory.empty() && entry.name==target_entry.name
                     ? std::filesystem::path("default.xbe") : utf8_path(path));
                 if (std::filesystem::exists(destination)) {
                     File previous(destination);
-                    if (previous.size() != entry.size || hash(previous, 0, previous.size()) != digest)
+                    if (previous.size() != entry.size)
+                        throw std::runtime_error("Existing extracted file differs from disc: " + path);
+                    // Only large files amortize scheduling a second digest.
+                    auto local = std::async(workers==3 && entry.size>=512*1024 ? std::launch::async : std::launch::deferred,
+                        [&] { return hash(previous, 0, previous.size()); });
+                    digest = disc.sha256(entry);
+                    if (local.get() != digest)
                         throw std::runtime_error("Existing extracted file differs from disc: " + path);
                     ++reused;
                 } else {
+                    digest = disc.sha256(entry);
                     // Publish only verified files, so an interrupted run can be repeated.
                     auto partial = destination;
                     partial += ".partial";
@@ -58,16 +70,16 @@ std::string prepare_disc(const std::filesystem::path& image,
                     std::filesystem::rename(partial, destination);
                     ++extracted;
                 }
-            }
+            } else digest = disc.sha256(entry);
+            index << path << '\t' << entry.sector << '\t' << entry.size << '\t' << digest << '\n';
         }
     }
     write_text(output / "disc-index.tsv", index.str(), true);
     Xbe executable(output / "default.xbe");
     if (!executable.supported()) throw std::runtime_error("Disc executable differs from supported target");
-    File source(image);
     std::ostringstream report;
     report << "{\"format\":\"smbd-disc-preparation-v1\",\"complete\":true,\"disc_size\":" << source.size()
-           << ",\"disc_sha256\":" << json(hash(source, 0, source.size()))
+           << ",\"disc_sha256\":" << json(image_digest.get())
            << ",\"executable_sha256\":" << json(executable.sha256)
            << ",\"files\":" << files << ",\"directories\":" << directories.size()
            << ",\"file_bytes\":" << bytes << ",\"extracted\":" << extracted << ",\"reused\":" << reused

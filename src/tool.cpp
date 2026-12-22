@@ -97,7 +97,7 @@ std::uint32_t number(std::string_view text) {
 }
 constexpr auto usage =
     "Super Monkey Ball Deluxe native tools (C++23)\n"
-    "  smbd-tool prepare ISO OUTPUT_DIRECTORY [--extract-shaders|--extract-all]\n"
+    "  smbd-tool prepare ISO OUTPUT_DIRECTORY [--extract-shaders|--extract-all] [--workers 1..3]\n"
     "  smbd-tool verify-disc ISO\n"
     "  smbd-tool check-subtitles ISO\n"
     "  smbd-tool install-files ISO OUTPUT_DIRECTORY [--copy-disc]\n"
@@ -110,7 +110,7 @@ constexpr auto usage =
     "  smbd-tool check-performance NEW_OUTPUT_DIRECTORY\n"
     "  smbd-tool verify-analysis XBE INSTRUCTIONS.tsv\n"
 #ifdef SMBD_HAS_SHADERS
-    "  smbd-tool compile-shaders XBE OUTPUT.cpp\n"
+    "  smbd-tool compile-shaders XBE OUTPUT.cpp [--workers 1..3]\n"
 #endif
     "  smbd-tool data|decode|analyse XBE ADDRESS LIMIT\n"
     "  smbd-tool references XBE FIRST END\n"
@@ -154,11 +154,17 @@ int tool_main(int argc, char** argv) {
         }
         const auto command = std::string_view(argv[1]);
         const auto started = std::chrono::steady_clock::now();
+        unsigned workers=1;
+        if((command=="prepare" || command=="compile-shaders") && argc>=6 && std::string_view(argv[argc-2])=="--workers") {
+            workers=number(argv[argc-1]);
+            if(workers<1 || workers>3) throw std::runtime_error("Worker count must be 1..3");
+            argc-=2;
+        }
         int result = 0;
         std::string output;
 #ifdef SMBD_HAS_SHADERS
         if(command=="compile-shaders" && argc==4) {
-            output=smbd::compile_shaders(paths[2],paths[3],true);
+            output=smbd::compile_shaders(paths[2],paths[3],true,workers);
         } else
 #endif
         if(command=="inspect-performance" && argc==4) {
@@ -183,7 +189,7 @@ int tool_main(int argc, char** argv) {
             if(option=="--extract-all") extraction=smbd::DiscExtraction::all;
             else if(option=="--extract-shaders") extraction=smbd::DiscExtraction::shaders;
             else if(argc==5) throw std::runtime_error(usage);
-            output = smbd::prepare_disc(paths[2],paths[3],extraction);
+            output = smbd::prepare_disc(paths[2],paths[3],extraction,workers);
         } else if (command == "verify-analysis" && argc == 4) {
             smbd::Xbe image(paths[2]);
             output = smbd::verify_analysis(image, paths[3]);

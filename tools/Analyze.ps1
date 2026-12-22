@@ -1,7 +1,8 @@
 param(
     [string]$Image = (Join-Path $PSScriptRoot '..\data\local\default.xbe'),
     [string]$GhidraHome = (Join-Path $PSScriptRoot '..\build\deps\ghidra_12.1.4_PUBLIC'),
-    [switch]$Reanalyze
+    [switch]$Reanalyze,
+    [switch]$SetupTools
 )
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -15,13 +16,17 @@ $scriptHash = (Get-FileHash -LiteralPath $export -Algorithm SHA256).Hash
 $evidenceHash = (Get-FileHash -LiteralPath (Join-Path $root 'knowledge\non_code_entries.json') -Algorithm SHA256).Hash
 $output = Join-Path $root 'data\local\analysis'
 $summaryPath = Join-Path $output 'summary.json'
-if (!$Reanalyze -and (Test-Path -LiteralPath $summaryPath)) {
+if (!$Reanalyze -and (Test-Path -LiteralPath $summaryPath) -and
+    (Test-Path -LiteralPath (Join-Path $output 'seeds.txt') -PathType Leaf) -and
+    (Test-Path -LiteralPath (Join-Path $output 'instructions.tsv') -PathType Leaf)) {
     $summary = Get-Content -LiteralPath $summaryPath -Raw | ConvertFrom-Json
-    if ($summary.sha256 -eq $target.file_sha256 -and $summary.export_script_sha256 -eq $scriptHash -and $summary.code_evidence_sha256 -eq $evidenceHash) {
+    if (!$summary.analysis_timed_out -and $summary.sha256 -eq $target.file_sha256 -and
+        $summary.export_script_sha256 -eq $scriptHash -and $summary.code_evidence_sha256 -eq $evidenceHash) {
         Write-Host "Reusing verified analysis: $($summary.functions) functions, $($summary.instructions) instructions."
         return
     }
 }
+if ($SetupTools) { $GhidraHome = & (Join-Path $PSScriptRoot 'Setup-Tools.ps1') }
 $headless = Join-Path ([IO.Path]::GetFullPath($GhidraHome)) 'support\analyzeHeadless.bat'
 if (!(Test-Path -LiteralPath $headless)) { throw 'Run tools\Setup-Tools.ps1 first.' }
 $project = Join-Path $root 'build\ghidra'

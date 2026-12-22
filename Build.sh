@@ -55,20 +55,39 @@ tool="$tools_directory/Release/smbd-tool"
 [[ $input != --tools-only ]] || exit 0
 local_data="$build_directory/Release/data/local"
 mkdir -p -- "$local_data"
-"$tool" prepare "$input" "$local_data" --extract-shaders > "$logs/prepare.json"
+"$tool" prepare "$input" "$local_data" --extract-shaders --workers "$workers" > "$logs/prepare.json"
 bash tools/Analyze.sh "$tool" "$local_data/default.xbe" "$build_directory"
-"$tool" batch "$local_data/default.xbe" "$build_directory/analysis/seeds.txt" 65536 8192 \
-    "$generated/game.cpp" --replace --shards 512 --report "$generated/batch.json"
+shards=512
+batch=(batch "$local_data/default.xbe" "$build_directory/analysis/seeds.txt" 65536 8192
+    "$generated/game.cpp" --replace --shards "$shards" --report "$generated/batch.json")
+batch_cache="$generated/batch-cache"
+batch_key=$({
+    printf '%s\0' "${batch[@]}"
+    sha256sum -- "$tool" "$local_data/default.xbe" "$build_directory/analysis/seeds.txt"
+} | sha256sum | cut -d' ' -f1)
+outputs=("$generated/game.cpp" "$generated/game.cpp.h" "$generated/game.cpp.S" "$generated/batch.json")
+for ((i=0; i<shards; ++i)); do
+    printf -v shard '%s/game.cpp.%02d.cpp' "$generated" "$i"
+    outputs+=("$shard")
+done
+batch_digest() { sha256sum -- "${outputs[@]}" | sha256sum | cut -d' ' -f1; }
+if [[ -f $batch_cache ]] && digest=$(batch_digest 2>/dev/null) && [[ $(<"$batch_cache") == "$batch_key $digest" ]]; then
+    echo 'Reusing verified native batch.'
+else
+    "$tool" "${batch[@]}"
+    digest=$(batch_digest)
+    printf '%s %s\n' "$batch_key" "$digest" > "$batch_cache"
+fi
 shader_bank="$generated/shader_bank.cpp"
 shader_cache="$generated/shader-cache"
 fingerprint=$(
-    sha256sum -- "$tool" "$local_data/default.xbe"
+    sha256sum -- "$tool" "$local_data/default.xbe" resources/upscaler/realesr-animevideov3.pth
     find "$local_data/media" -type f -name '*.xvu' -print0 | sort -z | xargs -0 -r sha256sum --
 )
 fingerprint=$(printf '%s' "$fingerprint" | sha256sum | cut -d' ' -f1)
 if [[ ! -f $shader_bank || ! -f $shader_cache ]] ||
     [[ $(cat "$shader_cache") != "$fingerprint $(smbd_sha256 "$shader_bank")" ]]; then
-    "$tool" compile-shaders "$local_data/default.xbe" "$shader_bank" > "$logs/shaders.json" || {
+    "$tool" compile-shaders "$local_data/default.xbe" "$shader_bank" --workers "$workers" > "$logs/shaders.json" || {
         cat "$logs/shaders.json" >&2; exit 1;
     }
     printf '%s %s\n' "$fingerprint" "$(smbd_sha256 "$shader_bank")" > "$shader_cache"
