@@ -115,7 +115,8 @@ std::string probe_cpu(Xbe& image,const std::filesystem::path& capture,const std:
                 else if(name=="fs_base") cpu.fs_base=value;
                 else if(name=="gs_base") cpu.gs_base=value;
                 else if(name=="mxcsr" && !(value&~0xFFFFU)) cpu.floating.mxcsr=value;
-                else if(name=="ultrawide" && value<=1) cpu.ultrawide=value!=0;
+                else if(name=="aspect" && value<std::size(display_aspects)) cpu.aspect=static_cast<std::uint8_t>(value);
+                else if(name=="ultrawide" && value<=1) cpu.aspect=value?2:0;
                 else if(name=="unlimited_render_distance" && value<=1) cpu.unlimited_render_distance=value!=0;
                 else throw std::runtime_error("Unknown CPU probe register");
             } else if(command=="xmm") {

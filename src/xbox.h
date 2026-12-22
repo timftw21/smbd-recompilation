@@ -28,7 +28,7 @@ struct XboxHost {
     std::uint32_t vblank_callback_slot = 0;
     bool trace_io = false, mute_audio = true;
     bool trace_storage=false;
-    bool widescreen=false,ultrawide=false;
+    unsigned aspect=0;
     bool unlimited_render_distance=false;
     bool corrected_subtitles=true;
     bool classic_rolling_sound=false;

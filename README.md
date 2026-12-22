@@ -46,7 +46,7 @@ Thanks to [@j-rve](https://github.com/j-rve) for the fix in [PR #7](https://gith
 - Keyboard and gamepad input, pause/resume, and native audio playback.
 - Creating and reopening game saves.
 - Saved display, refresh-rate, audio, game-file, and keyboard/controller bindings.
-- Original 4:3, widescreen 16:9, and ultrawide 21:9 options; 1×–4× internal resolution, FXAA/MSAA, and anisotropic filtering.
+- Original 4:3, widescreen 16:9 and 16:10, and ultrawide 21:9 options with 1×–4× internal resolution, FXAA/MSAA, and anisotropic filtering.
 - Fresh scene rendering above 60 Hz, with the original rule and input timing preserved.
 - Frame captures, offline rendering replay, and CPU/GPU performance reports.
 

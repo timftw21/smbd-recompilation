@@ -26,6 +26,11 @@
 #include <fstream>
 
 namespace smbd {
+// Menu positions are independent of the saved aspect IDs.
+static constexpr int aspect_modes[]={0,1,3,2};
+static constexpr const char* aspect_labels[]={"Standard (4:3)","Widescreen (16:9)","Widescreen (16:10)","Ultrawide (21:9)"};
+static_assert(std::size(aspect_modes)==std::size(aspect_labels) && std::size(aspect_modes)==std::size(display_aspects));
+
 Settings::Settings(std::filesystem::path base):root(std::move(base)) {
     copy_text(executable.data(),executable.size(),"data/local/default.xbe");
     copy_text(disc.data(),disc.size(),"Super Monkey Ball Deluxe/Super Monkey Ball Deluxe (USA).xiso.iso");
@@ -56,7 +61,7 @@ void Settings::load(const std::filesystem::path& path) {
         else if(name=="classic_rolling_sound") classic_rolling_sound=number!=0;
         else if(name=="discord_presence") discord_presence=number!=0;
         else if(name=="volume") volume=std::clamp(number,0,100);
-        else if(name=="aspect") aspect=std::clamp(number,0,2);
+        else if(name=="aspect") aspect=std::clamp(number,0,int(std::size(display_aspects))-1);
         else if(name=="resolution") resolution=std::clamp(number,1,4);
         else if(name=="refresh_rate" && (!number || (number>=30 && number<=1000))) refresh_rate=number;
         else if(name=="antialiasing" && number>=0 && number<=6) antialiasing=number;
@@ -83,7 +88,7 @@ void Settings::validate() const {
     Disc source(disc_path());source.verified_executable();
 }
 float Settings::output_gain(bool focused) const {return muted || (mute_on_focus_loss && !focused)?0.0f:std::clamp(volume,0,100)/100.0f;}
-float Settings::display_aspect() const {return aspect==2?21.0f/9:aspect==1?16.0f/9:4.0f/3;}
+float Settings::display_aspect() const {return display_aspects[aspect].ratio;}
 std::filesystem::path Settings::executable_path() const {return root/utf8_path(executable.data());}
 std::filesystem::path Settings::disc_path() const {return root/utf8_path(disc.data());}
 std::string check_presentation(const std::filesystem::path& directory,const std::filesystem::path& xbe,const std::filesystem::path& disc) {
@@ -129,8 +134,10 @@ std::string check_presentation(const std::filesystem::path& directory,const std:
         Renderer renderer(32,24,false,Renderer::debug_layer_available,scale);adapter=renderer.adapter();
         renderer.attach_window(window.get());
         const auto auxiliary=renderer.create_target(32,24);
-        for(int aspect=0;aspect<3;++aspect) {
+        for(int aspect:aspect_modes) {
             settings.aspect=aspect;renderer.aspect_ratio(settings.display_aspect());
+            settings.save(directory/"settings.cfg");restored.load(directory/"settings.cfg");
+            require(restored.aspect==aspect);
             renderer.set_target(0);renderer.clear(0xFF204060);renderer.publish_frame();
             require(renderer.display());const auto expected=renderer.read_display();renderer.present(false);
             renderer.clear(0xFFCC8844);const auto changed=renderer.readback();
@@ -189,10 +196,10 @@ std::string check_presentation(const std::filesystem::path& directory,const std:
         Renderer renderer(640,480,false,Renderer::debug_layer_available);
         renderer.attach_window(window.get());
         Xbox* running=nullptr;std::uint64_t frames=0;
-        const std::array<std::array<unsigned,4>,7> options{{{2,1,16,2},{1,4,2,0},{2,5,4,1},{1,6,8,2},{4,0,1,0},{1,3,0,1},{1,0,0,2}}};
+        const std::array<std::array<unsigned,4>,8> options{{{2,1,16,2},{1,4,2,0},{2,5,4,1},{1,6,8,2},{4,0,1,0},{1,3,0,1},{1,0,0,3},{1,0,0,2}}};
         const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
         XboxHost host;host.renderer=&renderer;host.storage=directory/"storage";host.mute_audio=true;
-        host.refresh_rate=[] {return 60U;};host.widescreen=true;
+        host.refresh_rate=[] {return 60U;};host.aspect=1;
         host.poll=[&](std::uint64_t) {return frames<(options.size()+1)*24 && std::chrono::steady_clock::now()<deadline;};
         host.frames=[&] {return frames;};
         host.flip=[&] {
@@ -203,15 +210,21 @@ std::string check_presentation(const std::filesystem::path& directory,const std:
                     const bool unlimited=(frames/24)%2!=0;
                     renderer.image_quality(option[0],option[1],option[2],unlimited);running->aspect_ratio(option[3]);
                     running->unlimited_render_distance(unlimited);
-                    renderer.aspect_ratio(option[3]==2?21.0f/9:option[3]==1?16.0f/9:4.0f/3);
+                    settings.aspect=option[3];renderer.aspect_ratio(settings.display_aspect());
                     const auto stats=renderer.stats();
                     require(stats.resolution_scale==option[0] && stats.antialiasing==option[1] && stats.anisotropy==option[2]);
                     require(stats.unlimited_render_distance==unlimited);
                     require(memory.load<std::uint8_t>(0x6C934C)==(option[3]!=0));
-                    require(memory.load<std::uint32_t>(0x402428)==(option[3]==2?std::bit_cast<std::uint32_t>(21.0f/9):0x3FE38E39U));
+                    const float wide=option[3]==3?16.0f/10:option[3]==2?21.0f/9:16.0f/9;
+                    require(settings.display_aspect()==(option[3]?wide:4.0f/3));
+                    require(memory.load<std::uint32_t>(0x402428)==std::bit_cast<std::uint32_t>(wide));
+                    if(option[3]==3) {
+                        require(memory.load<std::uint32_t>(0x40242C)==std::bit_cast<std::uint32_t>(768.0f));
+                        require(memory.load<std::uint32_t>(0x4B62E8)==std::bit_cast<std::uint32_t>(576.0f));
+                    }
                     const auto layout=std::bit_cast<std::int8_t>(memory.load<std::uint8_t>(0x73F190));
                     if(!option[3] || (layout>=0 && layout<=3)) {
-                        const auto aspect=option[3] && layout!=3?(option[3]==2?21.0f/9:16.0f/9):4.0f/3;
+                        const auto aspect=option[3] && layout!=3?wide:4.0f/3;
                         require(memory.load<std::uint32_t>(0x73F0EC)==std::bit_cast<std::uint32_t>(aspect));
                         for(unsigned i=0;i<5;++i) require(memory.load<std::uint32_t>(0x73F1D4+i*0x28C)==std::bit_cast<std::uint32_t>(aspect));
                     }
@@ -227,7 +240,7 @@ std::string check_presentation(const std::filesystem::path& directory,const std:
         require(result.boundary=="Native window closed" && frames>options.size()*24 && live_changes>=4);
         require(renderer.errors().empty());save_png(renderer.readback(),directory/"live-final.png");
     }
-    const auto report=std::format("{{\"format\":\"smbd-presentation-check-v1\",\"passed\":true,\"checks\":{},\"adapter\":{},\"hidden_window\":true,\"game_booted\":{},\"audio_output_muted\":true,\"live_graphics_changes\":{},\"scales\":[1,4],\"aspect_ratios\":[\"4:3\",\"16:9\",\"21:9\"]}}",checks,json(adapter),!xbe.empty(),live_changes);
+    const auto report=std::format("{{\"format\":\"smbd-presentation-check-v1\",\"passed\":true,\"checks\":{},\"adapter\":{},\"hidden_window\":true,\"game_booted\":{},\"audio_output_muted\":true,\"live_graphics_changes\":{},\"scales\":[1,4],\"aspect_ratios\":[\"4:3\",\"16:9\",\"16:10\",\"21:9\"]}}",checks,json(adapter),!xbe.empty(),live_changes);
     write_text(directory/"report.json",report+'\n',false);return report;
 }
 namespace {
@@ -591,9 +604,13 @@ void SettingsUi::draw(bool playing,bool recording,double fps,const std::function
                 help("Restores the looping rolling sound of the GameCube games, using the recordings on the game disc. Its pitch and volume follow the ball's speed.");
                 break;
             case 3: {
-                ImGui::SeparatorText("DISPLAY");constexpr const char* aspects[]={"Standard (4:3)","Widescreen (16:9)","Ultrawide (21:9)"};
-                label("Aspect ratio");changed|=ImGui::Combo("##Aspect",&settings_.aspect,aspects,3);
-                help("Uses the original game's Xbox display setting for the correct camera and widescreen layout. Applies immediately.");
+                ImGui::SeparatorText("DISPLAY");
+                int selected=int(std::ranges::find(aspect_modes,settings_.aspect)-std::begin(aspect_modes));
+                label("Aspect ratio");
+                if(ImGui::Combo("##Aspect",&selected,aspect_labels,std::size(aspect_labels))) {
+                    settings_.aspect=aspect_modes[selected];changed=true;
+                }
+                help("Adjusts the camera and interface to fit your display. Applies immediately.");
                 changed|=ImGui::Checkbox("V-sync",&settings_.vsync);help("Synchronizes presentation with your display to prevent tearing.");
                 ImGui::SameLine();
                 changed|=ImGui::Checkbox("Fullscreen",&settings_.fullscreen);

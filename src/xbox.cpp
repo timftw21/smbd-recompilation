@@ -43,13 +43,19 @@ constexpr std::uint32_t success=0,invalid_handle=0xC0000008,invalid_parameter=0x
 constexpr std::uint32_t page=4096,kernel_base=0x80010000,return_sentinel=0xFFFFFFF0;
 constexpr unsigned max_directory_entries=4096;
 constexpr std::uint32_t memory_nozero=0x800000; // Xbox MEM_NOZERO, used by its heap allocator.
-void ui_canvas(Memory& memory,bool ultrawide) {
+void configure_widescreen(Memory& memory,unsigned mode) {
+    if(mode>=std::size(display_aspects)) throw std::runtime_error("Invalid game aspect ratio");
+    // Standard mode switches off the Xbox widescreen flag. Restore the
+    // original widescreen records too, in case the player switches back.
+    const auto& display=display_aspects[mode?mode:1];
+    memory.store<std::uint32_t>(0x402428,std::bit_cast<std::uint32_t>(display.ratio));
+    memory.store<std::uint32_t>(0x40242C,std::bit_cast<std::uint32_t>(display.canvas_width));
     // Original 16:9 layout records: width, height, canvas width/height,
     // safe left/top/right/bottom and centre. Layout 1 is the shorter view.
     for(unsigned layout=0;layout<3;++layout) {
         const auto base=0x4B62C0U+40*layout;
-        const float width=ultrawide?(layout==1?840.0f:1120.0f):(layout==1?640.0f:480.0f*16/9);
-        for(const auto [offset,value]:{std::pair{0U,width},{8U,ultrawide?1120.0f:480.0f*16/9},
+        const float width=layout==1?display.short_width:display.canvas_width;
+        for(const auto [offset,value]:{std::pair{0U,width},{8U,display.canvas_width},
             {24U,width-16},{32U,width/2}}) memory.store<std::uint32_t>(base+offset,std::bit_cast<std::uint32_t>(value));
     }
 }
@@ -349,11 +355,7 @@ struct Xbox::State {
                     if(memory.load<std::uint32_t>(base+offset)!=std::bit_cast<std::uint32_t>(value))
                         throw std::runtime_error("Original UI canvas does not match the supported game");
             }
-            ui_canvas(memory,this->host.ultrawide);
-            if(this->host.ultrawide) {
-                memory.store<std::uint32_t>(0x402428,std::bit_cast<std::uint32_t>(21.0f/9));
-                memory.store<std::uint32_t>(0x40242C,std::bit_cast<std::uint32_t>(480.0f*21/9));
-            }
+            configure_widescreen(memory,this->host.aspect);
         }
 #ifdef _WIN32
         LARGE_INTEGER frequency{};
@@ -765,7 +767,7 @@ struct Xbox::State {
         auto& cpu=thread->cpu;
         cpu.kernel=&services; cpu.clock=&clock; cpu.diagnostic=live?nullptr:&diagnostic;
         cpu.dispatcher_entered=&dispatcher_entered;
-        cpu.ultrawide=host.ultrawide;
+        cpu.aspect=static_cast<std::uint8_t>(host.aspect);
         cpu.unlimited_render_distance=host.unlimited_render_distance;
         cpu.preempt=[](Cpu& cpu) {
             auto& host=*static_cast<State*>(cpu.kernel->context);
@@ -2859,7 +2861,7 @@ struct Xbox::State {
         } else if constexpr(Ordinal==2) {
             const auto option=argument(cpu,1),parameter=argument(cpu,2);
             if(option==6) // AV_PACK_STANDARD | AV_STANDARD_NTSC_M | AV_FLAGS_60Hz.
-                memory.store<std::uint32_t>(argument(cpu,3),0x00400101|(host.widescreen?0x00010000U:0U));
+                memory.store<std::uint32_t>(argument(cpu,3),0x00400101|(host.aspect?0x00010000U:0U));
             else if(option==11 && parameter<=5) flicker_filter=parameter;
             else if(option==14) luma_filter=parameter!=0;
             else throw NativeBoundary(cpu.eip,"native TV encoder option is unbound");
@@ -2871,7 +2873,7 @@ struct Xbox::State {
             // The compatibility profile owns these settings; they are not a dump
             // of the original machine's EEPROM or cryptographic keys.
             constexpr std::uint32_t language=1; // English.
-            const auto video=host.widescreen?0x00010000U:0U,bias=static_cast<std::uint32_t>(local_time_bias());
+            const auto video=host.aspect?0x00010000U:0U,bias=static_cast<std::uint32_t>(local_time_bias());
             if(index==0xFF) {
                 // The whole user-settings block. XAPI 305965 reads its time zone
                 // to show save times locally. The bias already includes daylight
@@ -3530,7 +3532,6 @@ std::string check_services(Xbe& image,const std::filesystem::path& disc,const st
     write_text(output/"report.json",result+'\n',false);return result;
 }
 void Xbox::aspect_ratio(unsigned mode) {
-    if(mode>2) throw std::runtime_error("Invalid game aspect ratio");
     auto& s=*state_;
     if(!s.current || s.current->cpu.registers[esp]<s.current->stack+64)
         throw std::runtime_error("Change the game aspect ratio at a guest frame boundary");
@@ -3538,14 +3539,12 @@ void Xbox::aspect_ratio(unsigned mode) {
     callback.preempt=nullptr;callback.diagnostic=nullptr;
     callback.floating.active=false;callback.floating.host_context=nullptr;
     const auto stack=callback.registers[esp]-64;
-    s.host.widescreen=mode!=0;s.host.ultrawide=mode==2;
-    for(auto& thread:s.threads) thread->cpu.ultrawide=s.host.ultrawide;
-    callback.ultrawide=s.host.ultrawide;
-    s.memory.store<std::uint8_t>(0x6C934C,s.host.widescreen);
-    s.memory.store<std::uint32_t>(0x402428,mode==2?std::bit_cast<std::uint32_t>(21.0f/9):0x3FE38E39U);
-    s.memory.store<std::uint32_t>(0x40242C,mode==2?std::bit_cast<std::uint32_t>(480.0f*21/9):0x44555555U);
-    ui_canvas(s.memory,s.host.ultrawide);
-    const float width=mode==2?480.0f*21/9:mode==1?480.0f*16/9:640.0f;
+    configure_widescreen(s.memory,mode);
+    s.host.aspect=mode;
+    callback.aspect=static_cast<std::uint8_t>(mode);
+    for(auto& thread:s.threads) thread->cpu.aspect=callback.aspect;
+    s.memory.store<std::uint8_t>(0x6C934C,mode!=0);
+    const float width=display_aspects[mode].canvas_width;
     s.memory.store<std::uint32_t>(0x482FC8,std::bit_cast<std::uint32_t>((width+1.0f/16)/8));
     // Verified original leaf routines refresh the canvas and all five camera aspects.
     FloatingScope floating(callback.floating);

@@ -1,4 +1,5 @@
 #pragma once
+#include "aspect.h"
 #include "floating.h"
 #include "frame_step.h"
 #include <array>
@@ -72,8 +73,10 @@ struct Cpu {
     std::uint32_t quantum_remaining = 1024;
     std::uint32_t gdt_base = 0;
     std::uint16_t gdt_limit = 0;
-    bool ultrawide = false;
+    std::uint8_t aspect = 0;
     bool unlimited_render_distance = false;
+    // The original game handles 4:3 and 16:9 without any HUD adjustments.
+    bool custom_widescreen() const { return aspect>1; }
 };
 
 class NativeBoundary : public std::runtime_error {

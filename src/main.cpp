@@ -333,7 +333,6 @@ int run(int argc,char** argv,bool restarting=false) {
     smbd::FrameClock::Time first_source{},last_source{},first_present{},last_present{};
     smbd::FrameClock display_clock;
     double fps=0;std::uint64_t fps_frames=0;auto fps_started=std::chrono::steady_clock::now();
-    const bool active_widescreen=settings.aspect!=0;
     float output_gain=-1;
     const auto deadline=seconds?std::chrono::steady_clock::now()+std::chrono::seconds(seconds):std::chrono::steady_clock::time_point::max();
     smbd::XboxHost host;
@@ -465,8 +464,7 @@ int run(int argc,char** argv,bool restarting=false) {
     host.mute_audio=muted;
     host.storage=storage.empty()?root/"data/user":std::filesystem::absolute(storage);
     host.performance=&performance;
-    host.widescreen=active_widescreen;
-    host.ultrawide=active_aspect==2;
+    host.aspect=active_aspect;
     host.unlimited_render_distance=active_unlimited_render_distance;
     host.corrected_subtitles=settings.corrected_subtitles;
     host.classic_rolling_sound=settings.classic_rolling_sound;

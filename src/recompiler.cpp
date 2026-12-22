@@ -441,24 +441,39 @@ public:
             // Complete geometry once for every immediate frontend producer:
             // sprites, fonts, outlined text and overlays, including tail calls.
             native_declarations["screen_primitives"]="void complete_screen_primitives(Memory&,bool);\n";
-            body << "    complete_screen_primitives(memory,cpu.ultrawide);\n";
+            body << "    complete_screen_primitives(memory,cpu.aspect==2);\n";
         }
         // Keep the minimap's local 16:9 camera and map its entire viewport to
-        // the wider display, anchored at the right edge. Its queued sprites
+        // the selected display, anchored at the right edge. Its queued sprites
         // must use the same mapping as its 3D image and stencil frame.
+        const bool map_projection=instruction.address==0x58C04 || instruction.address==0x58DB6;
         const bool map_view=instruction.address==0x58C3A || instruction.address==0x58F1C || instruction.address==0x59636;
         const bool map_clip=instruction.address==0x58C52 || instruction.address==0x58F2D || instruction.address==0x5964C;
         const bool map_sprite=instruction.address==0x59350 || instruction.address==0x594FA;
         const bool hud_scale=instruction.address==0x74EC6 || instruction.address==0x3D707 || instruction.address==0x3DBA7 ||
             instruction.address==0x3DE9D || instruction.address==0x3E286;
-        if(map_view || map_clip || map_sprite || hud_scale) {
-            const auto target=map_view?0x31790U:map_clip?0x23940U:map_sprite?0x75400U:0x28E40U;
+        if(map_projection || map_view || map_clip || map_sprite || hud_scale) {
+            const auto target=map_projection?0x24280U:map_view?0x31790U:map_clip?0x23940U:map_sprite?0x75400U:0x28E40U;
             if(ins.mnemonic!=ZYDIS_MNEMONIC_CALL || ins.length!=5 || instruction.target()!=target)
                 throw std::runtime_error("Original HUD layout call differs");
             used.insert(4);
-            body << "    if(cpu.ultrawide) { const auto status=_mm_getcsr();\n";
-            if(hud_scale) {
-                body << "    float scale=4.0f/7;\n";
+            // A viewport wider than the screen would have a negative X, which
+            // the Xbox SDK treats as unsigned. For those full-screen passes,
+            // apply X' = scale*X + (1-scale)*W in the projection instead.
+            // 59603 reuses the first matrix. The inset viewport still fits.
+            const bool full=(map_view && instruction.address!=0x58F1C) || (map_clip && instruction.address!=0x58F2D);
+            body << "    if(cpu.custom_widescreen()"
+                 << (map_projection?" && display_aspects[cpu.aspect].map_scale>1":full?" && display_aspects[cpu.aspect].map_scale<1":"")
+                 << ") { const auto status=_mm_getcsr();\n"
+                    "    const auto& display=display_aspects[cpu.aspect];\n";
+            if(map_projection) body <<
+                "    const auto matrix=memory.load<std::uint32_t>(esp);\n"
+                "    const auto element=[&](unsigned offset){return std::bit_cast<float>(memory.load<std::uint32_t>(matrix+offset));};\n"
+                "    const float scale=display.map_scale;\n"
+                "    memory.store<std::uint32_t>(matrix,std::bit_cast<std::uint32_t>(scale*element(0)));\n"
+                "    memory.store<std::uint32_t>(matrix+8,std::bit_cast<std::uint32_t>(scale*element(8)+(1-scale)*element(56)));\n";
+            else if(hud_scale) {
+                body << "    float scale=display.hud_scale;\n";
                 if(instruction.address==0x74EC6) body <<
                     // 74E70 saves the sprite caller's ESI below its XYZ scale
                     // arguments. Minimap arrows already include the original
@@ -466,27 +481,27 @@ public:
                     // after their rotation, through the native anchor matrix.
                     "    if(memory.load<std::uint32_t>(esp+16)==0x7550FU) {\n"
                     "        const auto sprite=memory.load<std::uint32_t>(esp+12);\n"
-                    "        if(memory.load<std::uint32_t>(sprite)==0x500U && memory.load<std::uint32_t>(sprite+0x34)==0x102000AU) scale=16.0f/21;\n"
+                    "        if(memory.load<std::uint32_t>(sprite)==0x500U && memory.load<std::uint32_t>(sprite+0x34)==0x102000AU) scale=display.map_scale;\n"
                     "    }\n";
                 body << "    memory.store<std::uint32_t>(esp,std::bit_cast<std::uint32_t>(scale));\n";
             }
             else if(map_sprite) body <<
                 "    const auto sprite=memory.load<std::uint32_t>(esp);\n"
-                "    const auto x=640.0f+(std::bit_cast<float>(memory.load<std::uint32_t>(sprite+4))-640.0f)*(16.0f/21);\n"
+                "    const auto x=640.0f+(std::bit_cast<float>(memory.load<std::uint32_t>(sprite+4))-640.0f)*display.map_scale;\n"
                 "    memory.store<std::uint32_t>(sprite+4,std::bit_cast<std::uint32_t>(x));\n"
                 "    memory.store<std::uint32_t>(sprite+0x34,memory.load<std::uint32_t>(sprite+0x34)|0x1000000U);\n"
                 "    memory.store<std::uint16_t>(sprite+0x40,static_cast<std::uint16_t>(static_cast<std::int32_t>(x)));\n";
             else if(map_view) body <<
                 "    const float width=memory.load<std::uint16_t>(memory.load<std::uint32_t>(0x6DD520U)+4);\n"
                 "    memory.store<std::uint32_t>(esp,std::bit_cast<std::uint32_t>(std::round(width+\n"
-                "        (std::bit_cast<float>(memory.load<std::uint32_t>(esp))-width)*(16.0f/21))));\n"
+                "        (std::bit_cast<float>(memory.load<std::uint32_t>(esp))-width)*display.map_scale)));\n"
                 "    memory.store<std::uint32_t>(esp+8,std::bit_cast<std::uint32_t>(\n"
-                "        std::round(std::bit_cast<float>(memory.load<std::uint32_t>(esp+8))*(16.0f/21))));\n";
+                "        std::round(std::bit_cast<float>(memory.load<std::uint32_t>(esp+8))*display.map_scale)));\n";
             else body <<
                 "    const float width=memory.load<std::uint16_t>(memory.load<std::uint32_t>(0x6DD520U)+4);\n"
                 "    const auto left=memory.load<std::uint32_t>(esp),size=memory.load<std::uint32_t>(esp+8);\n"
-                "    const auto x=static_cast<std::uint32_t>(width+(float(left)-width)*(16.0f/21));\n"
-                "    const auto right=static_cast<std::uint32_t>(std::ceil(width+(float(left)+size-width)*(16.0f/21)));\n"
+                "    const auto x=static_cast<std::uint32_t>(width+(float(left)-width)*display.map_scale);\n"
+                "    const auto right=static_cast<std::uint32_t>(std::ceil(width+(float(left)+size-width)*display.map_scale));\n"
                 "    memory.store<std::uint32_t>(esp,x);memory.store<std::uint32_t>(esp+8,right-x);\n";
             body << "    _mm_setcsr(status); }\n";
         }
@@ -499,7 +514,7 @@ public:
                     "        const auto sprite=memory.load<std::uint32_t>(esp);\n"
                     "        const auto x=std::bit_cast<float>(memory.load<std::uint32_t>(sprite+4));\n"
                     "        const auto pivot=static_cast<std::int16_t>(memory.load<std::uint16_t>(sprite+0x40));\n"
-                    "        const auto center=pivot+(x-pivot)*(cpu.ultrawide?7.0f/4:4.0f/3);\n"
+                    "        const auto center=pivot+(x-pivot)*(cpu.custom_widescreen()?display_aspects[cpu.aspect].ui_aspect:4.0f/3);\n"
                     "        memory.store<std::uint32_t>(sprite+4,std::bit_cast<std::uint32_t>(center));\n"
                     "    }\n";
         }
@@ -1548,9 +1563,9 @@ public:
                 if(hex_bytes(Bytes(instruction.bytes).first(ins.length))!="68ABAAAA3F")
                     throw std::runtime_error("Original perspective UI aspect differs");
                 // These UI sprites already contain the native 16:9 layout.
-                // Widen their separate 4:3 perspective by 21/16, matching
-                // the orthographic HUD without changing scene cameras.
-                value="(cpu.ultrawide?0x3FE00000U:"+value+")";
+                // Adjust the separate 4:3 perspective by the display's width
+                // relative to 16:9, matching the orthographic HUD.
+                value="(cpu.custom_widescreen()?std::bit_cast<std::uint32_t>(display_aspects[cpu.aspect].ui_aspect):"+value+")";
             }
             used.insert(4); dirty.insert(4);
             body << "    const auto value = " << value << ";\n    esp -= " << width / 8
@@ -1589,7 +1604,7 @@ public:
             if(map_aspect) {
                 if(ins.length!=5 || instruction.target()!=0xADDC0U) throw std::runtime_error("Original minimap aspect call differs");
                 body << "    const auto aspect=memory.load<std::uint32_t>(0x73F0ECU);\n"
-                    "    if(cpu.ultrawide) memory.store<std::uint32_t>(0x73F0ECU,0x3FE38E39U);\n";
+                    "    if(cpu.custom_widescreen()) memory.store<std::uint32_t>(0x73F0ECU,0x3FE38E39U);\n";
             }
             const bool indirect=!instruction.target() && !instruction.kernel_ordinal;
             if(indirect) body << "    const auto target=" << read(operands[0]) << ";\n";
@@ -1628,7 +1643,7 @@ public:
             body << "    if (cpu.eip != " << constant(next)
                  << ") smbd::unexpected_return(" << constant(instruction.address) << ");\n"
                  << "    restore();\n";
-            if(map_aspect) body << "    if(cpu.ultrawide) memory.store<std::uint32_t>(0x73F0ECU,aspect);\n";
+            if(map_aspect) body << "    if(cpu.custom_widescreen()) memory.store<std::uint32_t>(0x73F0ECU,aspect);\n";
             break;
         }
         case ZYDIS_MNEMONIC_RDTSC:
