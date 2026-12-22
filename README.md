@@ -10,7 +10,7 @@
 
 An unofficial native version of the original Xbox game for Windows, Linux x86-64, and Steam Deck, built around accurate gameplay, original presentation, and enhancements. This fan project is independent of SEGA. You must provide your own US Xbox game disc image. Original game files are not distributed here.
 
-**[Release 1.1.1](https://github.com/timftw21/smbd-recompilation/releases/tag/v1.1.1)** is available for [Windows x64](#windows-x64) and [Linux x86-64](#linux-x86-64). Steam Deck users can [build from source](#building-on-linux-and-steam-deck).
+**[Release 1.2.0](https://github.com/timftw21/smbd-recompilation/releases/tag/v1.2.0)** is available for [Windows x64](#windows-x64) and [Linux x86-64](#linux-x86-64). Steam Deck users can [build from source](#building-on-linux-and-steam-deck).
 
 ## AI disclosure
 
@@ -26,12 +26,15 @@ OpenAI Codex and Anthropic Claude have assisted with development and research. C
 
 ## Current status
 
-### Changes in 1.1.1
+### Changes in 1.2.0
 
-- Fixed an `ADXF_Open Fail` error when retrying a stage on Linux. The game could save a level as `STAGE201.lz` and then look for `stage201.lz`. It now finds the cached file even when the capitalization changes.
-- If two files differ only in capitalization and neither matches exactly, the game reports both names so it won't overwrite the wrong file.
+- **16:10 support.** Choose **Settings → Graphics → Aspect ratio → Widescreen (16:10)**, just below 16:9. The camera, HUD, and minimap adjust immediately. Existing aspect ratio preferences are preserved.
+- **Graphics and sound.** Fixed smeared water ripples in World 4, restored the width of the ball's sparks at higher resolutions, and corrected playback of the classic rolling sound.
+- **Gameplay and saves.** Save times now use your local time zone. Closing settings no longer sends a held button press to the game. Moving the window no longer causes a long burst of fast-forwarded gameplay.
+- **Setup and Linux.** You can reinstall over retained saves and preferences. The Linux AppImage now works with a home directory that is a symbolic link, including on Bazzite.
+- **Faster source builds.** A clean Windows Release build with three workers took 6 minutes 40 seconds, down from 17 minutes 23 seconds in the same benchmark. Repeat builds also reuse verified files.
 
-Thanks to [@j-rve](https://github.com/j-rve) for the fix in [PR #7](https://github.com/timftw21/smbd-recompilation/pull/7).
+See the [full changelog](https://github.com/timftw21/smbd-recompilation/compare/v1.1.1...v1.2.0) and [upgrade instructions](#saves-and-updates).
 
 ### Known issues
 
@@ -63,7 +66,7 @@ Thanks to [@j-rve](https://github.com/j-rve) for the fix in [PR #7](https://gith
 
 You need a Direct3D 11-capable graphics card and an XISO image of the **US Xbox release of Super Monkey Ball Deluxe**. A full raw-disc dump must first be converted to XISO. The executable is checked against [the supported-target registry](knowledge/supported_target.json).
 
-**[Download the 1.1.1 Windows installer](https://github.com/timftw21/smbd-recompilation/releases/download/v1.1.1/smbd-1.1.1-windows-x64-setup.exe)** · [Release notes and SHA-256 checksum](https://github.com/timftw21/smbd-recompilation/releases/tag/v1.1.1)
+**[Download the 1.2.0 Windows installer](https://github.com/timftw21/smbd-recompilation/releases/download/v1.2.0/smbd-1.2.0-windows-x64-setup.exe)** · [SHA-256 checksum](https://github.com/timftw21/smbd-recompilation/releases/download/v1.2.0/smbd-1.2.0-windows-x64-setup.exe.sha256)
 
 1. Run the installer and select your US Xbox XISO image.
 2. Choose an installation folder. You can keep a copy of the image with the game and create a desktop shortcut.
@@ -98,9 +101,9 @@ In **Game Files**, select your disc image and the prepared `data/local/default.x
 
 You need a Vulkan 1.4 driver compatible with DXVK 3.2.1 and a distribution with glibc 2.38 and GCC 13.2's libstdc++ or newer, such as Ubuntu 24.04, Fedora 39, Debian 13, or a current Arch-based system.
 
-**[Download the 1.1.1 Linux installer](https://github.com/timftw21/smbd-recompilation/releases/download/v1.1.1/smbd-1.1.1-linux-x64-setup)** · [Release notes and SHA-256 checksum](https://github.com/timftw21/smbd-recompilation/releases/tag/v1.1.1)
+**[Download the 1.2.0 Linux installer](https://github.com/timftw21/smbd-recompilation/releases/download/v1.2.0/smbd-1.2.0-linux-x64-setup)** · [SHA-256 checksum](https://github.com/timftw21/smbd-recompilation/releases/download/v1.2.0/smbd-1.2.0-linux-x64-setup.sha256)
 
-Allow the download to run as a program, either in your file manager's file properties or with `chmod +x smbd-1.1.1-linux-x64-setup`.
+Allow the download to run as a program, either in your file manager's file properties or with `chmod +x smbd-1.2.0-linux-x64-setup`.
 
 1. Open the installer and select your US Xbox XISO image. You can also drag the image onto the window.
 2. Choose an installation folder. You can keep a copy of the image with the game and create a desktop shortcut.
@@ -111,14 +114,14 @@ The default installation is in `~/.local/share/Super Monkey Ball Deluxe`. The in
 
 #### Portable AppImage
 
-**[Download the 1.1.1 Linux AppImage](https://github.com/timftw21/smbd-recompilation/releases/download/v1.1.1/smbd-1.1.1-linux-x86_64.AppImage)** · [SHA-256 checksum](https://github.com/timftw21/smbd-recompilation/releases/download/v1.1.1/smbd-1.1.1-linux-x86_64.AppImage.sha256)
+**[Download the 1.2.0 Linux AppImage](https://github.com/timftw21/smbd-recompilation/releases/download/v1.2.0/smbd-1.2.0-linux-x86_64.AppImage)** · [SHA-256 checksum](https://github.com/timftw21/smbd-recompilation/releases/download/v1.2.0/smbd-1.2.0-linux-x86_64.AppImage.sha256)
 
 Make the AppImage executable and import your US Xbox XISO once. Keep the disc image at the selected path. On subsequent launches, open the AppImage and choose **Play game**.
 
 ```sh
-chmod +x smbd-1.1.1-linux-x86_64.AppImage
-./smbd-1.1.1-linux-x86_64.AppImage --import-disc "/path/to/game.xiso.iso"
-./smbd-1.1.1-linux-x86_64.AppImage
+chmod +x smbd-1.2.0-linux-x86_64.AppImage
+./smbd-1.2.0-linux-x86_64.AppImage --import-disc "/path/to/game.xiso.iso"
+./smbd-1.2.0-linux-x86_64.AppImage
 ```
 
 Settings, saves, and the verified game executable are stored under `~/.local/share/smbd-recompilation`, or under `$XDG_DATA_HOME/smbd-recompilation` if configured. You can move or replace the AppImage and keep this data. Build instructions are in [BUILDING.txt](BUILDING.txt).
@@ -142,7 +145,7 @@ Use the bottom row to close settings, restart the running game, restore defaults
 - **Game Files:** Select and validate the XISO and executable.
 - **General:** Choose a refresh limit or Unlimited, toggle the frame-rate display, and opt in to Discord Rich Presence.
 - **Audio:** Adjust master volume, mute, or mute when the window loses focus. Enable **Classic ball rolling sound** under **Sound Effects** to hear the rolling samples from the Deluxe disc. It is off by default.
-- **Graphics:** Set aspect ratio, fullscreen, and V-sync.
+- **Graphics** lets you choose 4:3, 16:9, 16:10, or 21:9 and toggle fullscreen and V-sync.
 - **Enhancements:** Choose 1×–4× internal resolution, FXAA or supported MSAA levels, and anisotropic filtering up to 16×. Upscaled FMVs sharpens the game's movies, and Upscaled HUD enlarges HUD, menu and text artwork with the Real-ESRGAN AI upscaler; both need 2× or higher. Corrected subtitles fixes typos in the story and ending subtitles. The render distance override is recommended at higher internal resolutions. These settings and aspect ratio apply immediately.
 - **Controls:** Rebind keyboard keys, controller buttons, and stick directions, clear bindings, or restore the defaults.
 - **Diagnostics:** Capture a frame or record a slowdown.
@@ -181,6 +184,7 @@ For source builds, close the game, update the source, preserve your `data` and `
 Game code is translated ahead of time into native C++23. Xbox services use native implementations; the game does not run a CPU interpreter. Extraction, analysis, rendering inspection, and diagnostics share the project's native core.
 
 - [Burnout 2 recompilation](https://github.com/timftw21/burnout2-recompilation): reusable extraction, CPU, and recompilation foundations.
+- [@j-rve](https://github.com/j-rve) contributed the [Linux stage retry fix](https://github.com/timftw21/smbd-recompilation/pull/7).
 - SDL3: windows, controllers, and audio.
 - Dear ImGui: settings and diagnostic controls.
 - Zydis and Ghidra: offline instruction analysis and generation.
