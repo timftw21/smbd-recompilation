@@ -10,7 +10,7 @@
 
 An unofficial native version of the original Xbox game for Windows, Linux x86-64, and Steam Deck, built around accurate gameplay, original presentation, and enhancements. This fan project is independent of SEGA. You must provide your own US Xbox game disc image. Original game files are not distributed here.
 
-**[Release 1.2.0](https://github.com/timftw21/smbd-recompilation/releases/tag/v1.2.0)** is available for [Windows x64](#windows-x64) and [Linux x86-64](#linux-x86-64). Steam Deck users can [build from source](#building-on-linux-and-steam-deck).
+**[Release 1.2.5](https://github.com/timftw21/smbd-recompilation/releases/tag/v1.2.5)** is available for [Windows x64](#windows-x64) and [Linux x86-64](#linux-x86-64). Steam Deck users can [build from source](#building-on-linux-and-steam-deck).
 
 ## AI disclosure
 
@@ -26,15 +26,11 @@ OpenAI Codex and Anthropic Claude have assisted with development and research. C
 
 ## Current status
 
-### Changes in 1.2.0
+### Changes in 1.2.5
 
-- **16:10 support.** Choose **Settings → Graphics → Aspect ratio → Widescreen (16:10)**, just below 16:9. The camera, HUD, and minimap adjust immediately. Existing aspect ratio preferences are preserved.
-- **Graphics and sound.** Fixed smeared water ripples in World 4, restored the width of the ball's sparks at higher resolutions, and corrected playback of the classic rolling sound.
-- **Gameplay and saves.** Save times now use your local time zone. Closing settings no longer sends a held button press to the game. Moving the window no longer causes a long burst of fast-forwarded gameplay.
-- **Setup and Linux.** You can reinstall over retained saves and preferences. The Linux AppImage now works with a home directory that is a symbolic link, including on Bazzite.
-- **Faster source builds.** A clean Windows Release build with three workers took 6 minutes 40 seconds, down from 17 minutes 23 seconds in the same benchmark. Repeat builds also reuse verified files.
+- **GameCube stick response.** Deluxe adds its own dead zone on top of the one in the GameCube games. The stick does nothing for roughly the first quarter of its movement, then reacts sharply. Turn on **Settings → General → GameCube stick response** to tilt the stage from about a tenth of the way and get finer control. It is off by default and works with the game's own stick calibration. Reported in [issue #9](https://github.com/timftw21/smbd-recompilation/issues/9).
 
-See the [full changelog](https://github.com/timftw21/smbd-recompilation/compare/v1.1.1...v1.2.0) and [upgrade instructions](#saves-and-updates).
+See the [full changelog](https://github.com/timftw21/smbd-recompilation/compare/v1.2.0...v1.2.5) and [upgrade instructions](#saves-and-updates). For 16:10 support and the other recent fixes, see the [1.2.0 release notes](https://github.com/timftw21/smbd-recompilation/releases/tag/v1.2.0).
 
 ### Known issues
 
@@ -66,7 +62,7 @@ See the [full changelog](https://github.com/timftw21/smbd-recompilation/compare/
 
 You need a Direct3D 11-capable graphics card and an XISO image of the **US Xbox release of Super Monkey Ball Deluxe**. A full raw-disc dump must first be converted to XISO. The executable is checked against [the supported-target registry](knowledge/supported_target.json).
 
-**[Download the 1.2.0 Windows installer](https://github.com/timftw21/smbd-recompilation/releases/download/v1.2.0/smbd-1.2.0-windows-x64-setup.exe)** · [SHA-256 checksum](https://github.com/timftw21/smbd-recompilation/releases/download/v1.2.0/smbd-1.2.0-windows-x64-setup.exe.sha256)
+**[Download the 1.2.5 Windows installer](https://github.com/timftw21/smbd-recompilation/releases/download/v1.2.5/smbd-1.2.5-windows-x64-setup.exe)** · [SHA-256 checksum](https://github.com/timftw21/smbd-recompilation/releases/download/v1.2.5/smbd-1.2.5-windows-x64-setup.exe.sha256)
 
 1. Run the installer and select your US Xbox XISO image.
 2. Choose an installation folder. You can keep a copy of the image with the game and create a desktop shortcut.
@@ -101,9 +97,9 @@ In **Game Files**, select your disc image and the prepared `data/local/default.x
 
 You need a Vulkan 1.4 driver compatible with DXVK 3.2.1 and a distribution with glibc 2.38 and GCC 13.2's libstdc++ or newer, such as Ubuntu 24.04, Fedora 39, Debian 13, or a current Arch-based system.
 
-**[Download the 1.2.0 Linux installer](https://github.com/timftw21/smbd-recompilation/releases/download/v1.2.0/smbd-1.2.0-linux-x64-setup)** · [SHA-256 checksum](https://github.com/timftw21/smbd-recompilation/releases/download/v1.2.0/smbd-1.2.0-linux-x64-setup.sha256)
+**[Download the 1.2.5 Linux installer](https://github.com/timftw21/smbd-recompilation/releases/download/v1.2.5/smbd-1.2.5-linux-x64-setup)** · [SHA-256 checksum](https://github.com/timftw21/smbd-recompilation/releases/download/v1.2.5/smbd-1.2.5-linux-x64-setup.sha256)
 
-Allow the download to run as a program, either in your file manager's file properties or with `chmod +x smbd-1.2.0-linux-x64-setup`.
+Allow the download to run as a program, either in your file manager's file properties or with `chmod +x smbd-1.2.5-linux-x64-setup`.
 
 1. Open the installer and select your US Xbox XISO image. You can also drag the image onto the window.
 2. Choose an installation folder. You can keep a copy of the image with the game and create a desktop shortcut.
@@ -114,14 +110,14 @@ The default installation is in `~/.local/share/Super Monkey Ball Deluxe`. The in
 
 #### Portable AppImage
 
-**[Download the 1.2.0 Linux AppImage](https://github.com/timftw21/smbd-recompilation/releases/download/v1.2.0/smbd-1.2.0-linux-x86_64.AppImage)** · [SHA-256 checksum](https://github.com/timftw21/smbd-recompilation/releases/download/v1.2.0/smbd-1.2.0-linux-x86_64.AppImage.sha256)
+**[Download the 1.2.5 Linux AppImage](https://github.com/timftw21/smbd-recompilation/releases/download/v1.2.5/smbd-1.2.5-linux-x86_64.AppImage)** · [SHA-256 checksum](https://github.com/timftw21/smbd-recompilation/releases/download/v1.2.5/smbd-1.2.5-linux-x86_64.AppImage.sha256)
 
 Make the AppImage executable and import your US Xbox XISO once. Keep the disc image at the selected path. On subsequent launches, open the AppImage and choose **Play game**.
 
 ```sh
-chmod +x smbd-1.2.0-linux-x86_64.AppImage
-./smbd-1.2.0-linux-x86_64.AppImage --import-disc "/path/to/game.xiso.iso"
-./smbd-1.2.0-linux-x86_64.AppImage
+chmod +x smbd-1.2.5-linux-x86_64.AppImage
+./smbd-1.2.5-linux-x86_64.AppImage --import-disc "/path/to/game.xiso.iso"
+./smbd-1.2.5-linux-x86_64.AppImage
 ```
 
 Settings, saves, and the verified game executable are stored under `~/.local/share/smbd-recompilation`, or under `$XDG_DATA_HOME/smbd-recompilation` if configured. You can move or replace the AppImage and keep this data. Build instructions are in [BUILDING.txt](BUILDING.txt).
