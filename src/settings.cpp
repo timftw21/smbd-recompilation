@@ -59,6 +59,7 @@ void Settings::load(const std::filesystem::path& path) {
         else if(name=="upscaled_hud") upscaled_hud=number!=0;
         else if(name=="corrected_subtitles") corrected_subtitles=number!=0;
         else if(name=="classic_rolling_sound") classic_rolling_sound=number!=0;
+        else if(name=="gamecube_sticks") gamecube_sticks=number!=0;
         else if(name=="discord_presence") discord_presence=number!=0;
         else if(name=="volume") volume=std::clamp(number,0,100);
         else if(name=="aspect") aspect=std::clamp(number,0,int(std::size(display_aspects))-1);
@@ -74,8 +75,8 @@ void Settings::load(const std::filesystem::path& path) {
     if(input.bad() || !input.eof()) throw std::runtime_error("Cannot read settings");
 }
 void Settings::save(const std::filesystem::path& path) const {
-    auto text=std::format("executable={}\ndisc={}\nshow_fps={}\nvolume={}\nmuted={}\nmute_on_focus_loss={}\naspect={}\nvsync={}\nfullscreen={}\nresolution={}\nrefresh_rate={}\nantialiasing={}\nanisotropy={}\nunlimited_render_distance={}\nupscaled_movies={}\nupscaled_hud={}\ncorrected_subtitles={}\nclassic_rolling_sound={}\ndiscord_presence={}\n",
-        executable.data(),disc.data(),int(show_fps),volume,int(muted),int(mute_on_focus_loss),aspect,int(vsync),int(fullscreen),resolution,refresh_rate,antialiasing,anisotropy,int(unlimited_render_distance),int(upscaled_movies),int(upscaled_hud),int(corrected_subtitles),int(classic_rolling_sound),int(discord_presence));
+    auto text=std::format("executable={}\ndisc={}\nshow_fps={}\nvolume={}\nmuted={}\nmute_on_focus_loss={}\naspect={}\nvsync={}\nfullscreen={}\nresolution={}\nrefresh_rate={}\nantialiasing={}\nanisotropy={}\nunlimited_render_distance={}\nupscaled_movies={}\nupscaled_hud={}\ncorrected_subtitles={}\nclassic_rolling_sound={}\ngamecube_sticks={}\ndiscord_presence={}\n",
+        executable.data(),disc.data(),int(show_fps),volume,int(muted),int(mute_on_focus_loss),aspect,int(vsync),int(fullscreen),resolution,refresh_rate,antialiasing,anisotropy,int(unlimited_render_distance),int(upscaled_movies),int(upscaled_hud),int(corrected_subtitles),int(classic_rolling_sound),int(gamecube_sticks),int(discord_presence));
     for(unsigned i=0;i<control_actions.size();++i) text+=std::format("key_{}={}\npad_{}={}\n",control_actions[i].id,bindings[i].keyboard,control_actions[i].id,bindings[i].gamepad);
     if(text.find('\r')!=std::string::npos || std::string_view(executable.data()).find('\n')!=std::string_view::npos ||
        std::string_view(disc.data()).find('\n')!=std::string_view::npos) throw std::runtime_error("Game paths cannot contain line breaks");
@@ -96,14 +97,14 @@ std::string check_presentation(const std::filesystem::path& directory,const std:
     std::filesystem::create_directories(directory);
     unsigned checks=0;
     const auto require=[&](bool condition) {++checks;if(!condition) throw std::runtime_error(std::format("Completed-frame presentation check {} failed",checks));};
-    Settings settings;require(settings.refresh_rate==60 && !settings.unlimited_render_distance && !settings.upscaled_movies && !settings.upscaled_hud && settings.corrected_subtitles && !settings.classic_rolling_sound);
+    Settings settings;require(settings.refresh_rate==60 && !settings.unlimited_render_distance && !settings.upscaled_movies && !settings.upscaled_hud && settings.corrected_subtitles && !settings.classic_rolling_sound && !settings.gamecube_sticks);
     for(bool unlimited:{true,false}) {
         settings.unlimited_render_distance=unlimited;settings.upscaled_movies=!unlimited;settings.upscaled_hud=unlimited;settings.corrected_subtitles=unlimited;
-        settings.classic_rolling_sound=unlimited;
+        settings.classic_rolling_sound=unlimited;settings.gamecube_sticks=!unlimited;
         settings.save(directory/"settings.cfg");
         Settings restored;restored.load(directory/"settings.cfg");
         require(restored.unlimited_render_distance==unlimited && restored.upscaled_movies==!unlimited && restored.upscaled_hud==unlimited &&
-            restored.corrected_subtitles==unlimited && restored.classic_rolling_sound==unlimited);
+            restored.corrected_subtitles==unlimited && restored.classic_rolling_sound==unlimited && restored.gamecube_sticks==!unlimited);
     }
     settings.upscaled_movies=false;settings.upscaled_hud=false;settings.corrected_subtitles=true;
     for(int rate:{0,30,144,360,1000}) {
@@ -585,6 +586,8 @@ void SettingsUi::draw(bool playing,bool recording,double fps,const std::function
                     ImGui::EndCombo();
                 }
                 help("Sets the rendering rate while keeping game timing unchanged. Unlimited removes the cap; V-sync follows your display.");
+                ImGui::SeparatorText("CONTROLLER");changed|=ImGui::Checkbox("GameCube stick response",&settings_.gamecube_sticks);
+                help("Matches the stick feel of the GameCube games. Deluxe ignores roughly the first quarter of the stick's movement; this lowers that to about a tenth and makes tilting more gradual. Applies immediately.");
                 ImGui::SeparatorText("ON-SCREEN INFO");changed|=ImGui::Checkbox("Show frame rate",&settings_.show_fps);
                 help("Displays the presentation frame rate in the upper-right corner.");
                 ImGui::SeparatorText("DISCORD");

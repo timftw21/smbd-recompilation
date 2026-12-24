@@ -1,0 +1,68 @@
+GameCube stick response
+
+USA XBE SHA-256 9B49918BC4CD0D2541369534F9A458679F43C63462869F0F37C0ED69B3349DC2
+Reported as https://github.com/timftw21/smbd-recompilation/issues/9
+
+Original Deluxe path
+23F590 is the GameCube games' input_main. It calls the pad reader 2BE50, then
+applies the octagon routine 23F3B0 to each left stick, an inlined copy to each
+right stick, and stores the result at 891EC8 + 3Ch*port (left stick +2/+3,
+right stick +4/+5). Every menu and gameplay stick consumer reads that copy.
+
+2BE50 converts XInputGetState to a GameCube PADStatus. For each of the four
+axes separately it returns zero while |axis| <= 170Ah (5898, 18% of travel).
+Beyond that it subtracts 5898 and scales by 36B9C4 (127/26869) or 36B9C0
+(128/26870), giving -128..127.
+
+23F3B0 maps the pad's calibrated octagon to a square of +-105 (426E94), then
+looks up the 100-byte curve at 426E30. The curve is zero below index 13 and
+reaches 60 at index 99. The default octagon is 84 on the axes and 59 on the
+diagonals at 684078 (left, per port), and 80/56 at 426EA8 (right).
+
+GameCube source
+smb-decomp revision 5cd6ffccf3f8508231c7cd9cce5b722be4465a2b, src/input.c
+(https://github.com/camthesaxman/smb-decomp): input_main and func_80025B1C use
+PADRead values directly. Its 84/59 and 80/56 octagons, +-105 square and all
+100 curve bytes are identical to Deluxe's. There is no earlier dead zone.
+Stage tilt is also unchanged. A7880 uses the stick over 60, the 23 degree limit
+and the 0.2 smoothing of world_sub_input_main in src/main_loop/world.c of
+https://github.com/girlyoulookthebest/smb2-decomp.
+
+So Deluxe applies two dead zones in a row. The first also stretches the
+remaining travel, which makes the rest of the stick more sensitive.
+
+Range of a GameCube stick
+Dolphin's GCPadEmu.h gives gate radii of 0.7937125 (main) and 0.7221375 (C),
+"averaged from multiple genuine GameCube controllers". Over 127 these are
+100.8 and 91.7 pad units at full tilt. The console and controller were not
+measured directly for this project.
+
+Left stick pushed along one axis, as a share of travel:
+                         Deluxe    GameCube response
+Tilt starts at            24.8%       10.4%
+Full tilt from            69.3%       78.9%
+Output at 20% travel         0%          5%
+Output at 30% travel         5%         13%
+Output at 40% travel        17%         25%
+Output at 50% travel        38%         38%
+Output at 60% travel        67%         57%
+Output at 70% travel       100%         78%
+
+Option
+General > GameCube stick response (gamecube_sticks, off by default) changes
+only the axes returned by the native XInputGetState. It works out the pad value
+a GameCube stick reports at the same tilt, then returns the axis that 2BE50
+converts to exactly that value. 2BE50, the octagon, the curve and all original
+code run unmodified. Keyboard movement is always full tilt, so it is unaffected.
+
+The game's own stick calibration (2770E0, 2B3770) stores measured octagons at
+684078 and in the save. Calibrating without this option records up to 127 on
+the axes, which a 100.8 range could never reach. When a port's stored octagon
+exceeds 101 on any axis, the option uses a full range of 127 instead. That is
+the response of a calibrated GameCube controller.
+
+Check
+smbd-tool check-services drives an SDL gamepad through the native service and
+the compiled 23F590. It compares both sticks over the whole range with 23F3B0
+applied directly to GameCube pad values, and checks both dead zones and full
+tilt after a calibration.

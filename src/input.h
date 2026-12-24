@@ -6,6 +6,7 @@
 #include <span>
 
 struct SDL_Gamepad;
+struct SDL_Joystick;
 union SDL_Event;
 namespace smbd {
 struct GamepadState {
@@ -65,6 +66,21 @@ private:
     std::uint64_t updated_=0;
     std::uint32_t device_id_=0;
     ControlBindings bindings_=default_bindings();
+};
+// An SDL gamepad driven by the offline checks.
+class VirtualPad {
+public:
+    VirtualPad();
+    ~VirtualPad();
+    VirtualPad(const VirtualPad&)=delete;
+    VirtualPad& operator=(const VirtualPad&)=delete;
+    void axis(int index,std::int16_t value);
+    void button(int index,bool value);
+    void detach();
+    std::uint32_t id=0;
+    std::uint16_t low=0,high=0;
+private:
+    SDL_Joystick* joystick_=nullptr;
 };
 std::string check_input();
 }

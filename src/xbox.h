@@ -32,6 +32,7 @@ struct XboxHost {
     bool unlimited_render_distance=false;
     bool corrected_subtitles=true;
     bool classic_rolling_sound=false;
+    bool gamecube_sticks=false;
 };
 struct BootIo {
     std::uint32_t ordinal=0,status=0,information=0,callsite=0;
@@ -86,6 +87,7 @@ public:
     void unlimited_render_distance(bool);
     void corrected_subtitles(bool); // Applies from the next subtitle script load.
     void classic_rolling_sound(bool);
+    void gamecube_sticks(bool);
     bool movie_sync() const;
 private:
     friend std::string check_services(Xbe&,const std::filesystem::path&,const std::filesystem::path&);

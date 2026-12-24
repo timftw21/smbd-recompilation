@@ -161,32 +161,29 @@ std::uint32_t Input::rumble(unsigned port,std::uint16_t low,std::uint16_t high) 
     if(!SDL_RumbleGamepad(devices_[port],low,high,1000)) return 31;
     rumble_[port]={low,high,(low || high)?SDL_GetTicksNS()+500000000:0};return 0;
 }
+VirtualPad::VirtualPad() {
+    if(!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) throw std::runtime_error(SDL_GetError());
+    SDL_VirtualJoystickDesc description{};SDL_INIT_INTERFACE(&description);
+    description.type=SDL_JOYSTICK_TYPE_GAMEPAD;description.naxes=SDL_GAMEPAD_AXIS_COUNT;
+    description.nbuttons=SDL_GAMEPAD_BUTTON_COUNT;description.axis_mask=(1U<<SDL_GAMEPAD_AXIS_COUNT)-1;
+    description.button_mask=(1U<<SDL_GAMEPAD_BUTTON_COUNT)-1;description.name="Super Monkey Ball Deluxe offline input diagnostic";
+    description.userdata=this;
+    description.Rumble=[](void* context,Uint16 low,Uint16 high) {
+        auto& device=*static_cast<VirtualPad*>(context);device.low=low;device.high=high;return true;
+    };
+    id=SDL_AttachVirtualJoystick(&description);
+    if(id) joystick_=SDL_OpenJoystick(id);
+    if(!joystick_) {
+        const std::string error=SDL_GetError();if(id) SDL_DetachVirtualJoystick(id);
+        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);throw std::runtime_error(error);
+    }
+}
+void VirtualPad::detach() {if(joystick_) {SDL_CloseJoystick(joystick_);joystick_=nullptr;}if(id) {SDL_DetachVirtualJoystick(id);id=0;}}
+VirtualPad::~VirtualPad() {detach();SDL_QuitSubSystem(SDL_INIT_GAMEPAD);}
+void VirtualPad::axis(int index,std::int16_t value) {if(!SDL_SetJoystickVirtualAxis(joystick_,index,value)) throw std::runtime_error(SDL_GetError());}
+void VirtualPad::button(int index,bool value) {if(!SDL_SetJoystickVirtualButton(joystick_,index,value)) throw std::runtime_error(SDL_GetError());}
 std::string check_input() {
-    struct VirtualDevice {
-        SDL_JoystickID id=0;SDL_Joystick* joystick=nullptr;
-        std::uint16_t low=0,high=0;
-        VirtualDevice() {
-            if(!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) throw std::runtime_error(SDL_GetError());
-            SDL_VirtualJoystickDesc description{};SDL_INIT_INTERFACE(&description);
-            description.type=SDL_JOYSTICK_TYPE_GAMEPAD;description.naxes=SDL_GAMEPAD_AXIS_COUNT;
-            description.nbuttons=SDL_GAMEPAD_BUTTON_COUNT;description.axis_mask=(1U<<SDL_GAMEPAD_AXIS_COUNT)-1;
-            description.button_mask=(1U<<SDL_GAMEPAD_BUTTON_COUNT)-1;description.name="Super Monkey Ball Deluxe offline input diagnostic";
-            description.userdata=this;
-            description.Rumble=[](void* context,Uint16 low,Uint16 high) {
-                auto& device=*static_cast<VirtualDevice*>(context);device.low=low;device.high=high;return true;
-            };
-            id=SDL_AttachVirtualJoystick(&description);
-            if(id) joystick=SDL_OpenJoystick(id);
-            if(!joystick) {
-                const std::string error=SDL_GetError();if(id) SDL_DetachVirtualJoystick(id);
-                SDL_QuitSubSystem(SDL_INIT_GAMEPAD);throw std::runtime_error(error);
-            }
-        }
-        void detach() {if(joystick) {SDL_CloseJoystick(joystick);joystick=nullptr;}if(id) {SDL_DetachVirtualJoystick(id);id=0;}}
-        ~VirtualDevice() {detach();SDL_QuitSubSystem(SDL_INIT_GAMEPAD);}
-        void axis(unsigned index,Sint16 value) {if(!SDL_SetJoystickVirtualAxis(joystick,index,value)) throw std::runtime_error(SDL_GetError());}
-        void button(SDL_GamepadButton button,bool value) {if(!SDL_SetJoystickVirtualButton(joystick,button,value)) throw std::runtime_error(SDL_GetError());}
-    } device;
+    VirtualPad device;
     device.axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER,-32768);device.axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER,-32768);
     Input input(false,true,device.id);
     unsigned cases=0;

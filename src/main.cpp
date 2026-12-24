@@ -468,6 +468,7 @@ int run(int argc,char** argv,bool restarting=false) {
     host.unlimited_render_distance=active_unlimited_render_distance;
     host.corrected_subtitles=settings.corrected_subtitles;
     host.classic_rolling_sound=settings.classic_rolling_sound;
+    host.gamecube_sticks=settings.gamecube_sticks;
     host.refresh_rate=[&] {return pacing().rate;};
     host.display_paced=[&] {
         const bool paced=std::exchange(display_paced_frame,false) && pacing().display_driven;
@@ -509,6 +510,7 @@ int run(int argc,char** argv,bool restarting=false) {
         if(gain!=output_gain) {running->output_gain(gain);output_gain=gain;}
         running->corrected_subtitles(settings.corrected_subtitles);
         running->classic_rolling_sound(settings.classic_rolling_sound);
+        running->gamecube_sticks(settings.gamecube_sticks);
         share_activity();
         if(capture_was_pending && !running->capture_status().pending) {
             capture_was_pending=false;

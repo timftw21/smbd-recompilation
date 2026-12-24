@@ -143,7 +143,7 @@ Press **F1** or **Esc**, or the gamepad **Back** button, to open settings. Prefe
 Use the bottom row to close settings, restart the running game, restore defaults, or **Exit game**.
 
 - **Game Files:** Select and validate the XISO and executable.
-- **General:** Choose a refresh limit or Unlimited, toggle the frame-rate display, and opt in to Discord Rich Presence.
+- **General:** Choose a refresh limit or Unlimited, toggle the frame-rate display, and opt in to Discord Rich Presence. Enable **GameCube stick response** under **Controller** to match the stick feel of the GameCube games. It is off by default.
 - **Audio:** Adjust master volume, mute, or mute when the window loses focus. Enable **Classic ball rolling sound** under **Sound Effects** to hear the rolling samples from the Deluxe disc. It is off by default.
 - **Graphics** lets you choose 4:3, 16:9, 16:10, or 21:9 and toggle fullscreen and V-sync.
 - **Enhancements:** Choose 1×–4× internal resolution, FXAA or supported MSAA levels, and anisotropic filtering up to 16×. Upscaled FMVs sharpens the game's movies, and Upscaled HUD enlarges HUD, menu and text artwork with the Real-ESRGAN AI upscaler; both need 2× or higher. Corrected subtitles fixes typos in the story and ending subtitles. The render distance override is recommended at higher internal resolutions. These settings and aspect ratio apply immediately.
@@ -157,6 +157,8 @@ To share your game activity, start Discord desktop and turn on **Settings → Ge
 ## Controls
 
 Connected gamepads use the left stick for stage tilt, **A** to confirm, **B** to go back, and **Start** to pause.
+
+Deluxe adds its own dead zone on top of the one in the GameCube games, so it ignores roughly the first quarter of the stick's movement. **Settings → General → GameCube stick response** lowers that to about a tenth and makes tilting more gradual. If your stick drifts, leave it off.
 
 | Action | Keyboard |
 | --- | --- |

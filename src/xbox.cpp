@@ -32,6 +32,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <thread>
 
 namespace smbd {
 void reset_frame_history();
@@ -1430,6 +1431,20 @@ struct Xbox::State {
         memory.store<std::uint32_t>(gamepad_type+4,memory.load<std::uint32_t>(gamepad_type+4)|(previous^mask));
         memory.store<std::uint32_t>(gamepad_type,mask);
     }
+    // Deluxe's pad reader 2BE50 cuts 5898 from every axis and stretches the rest
+    // to -128..127. The GameCube games' stick code then applies its own dead zone
+    // and curve. Return the axis that makes the reader produce what a GameCube
+    // stick reports at the same tilt. See knowledge/stick_response.txt.
+    std::int16_t gamecube_axis(unsigned port,unsigned axis,std::int16_t value) const {
+        int range=axis<2?1008:917; // Tenths of a pad unit at full tilt.
+        // An in-game calibration made without this option measured the reader's
+        // full range. Keep that range, or full tilt would fall short of it.
+        if(axis<2) for(unsigned notch:{0U,5U,8U,13U})
+            if(std::abs(int(static_cast<std::int8_t>(memory.load<std::uint8_t>(0x00684078+port*16+notch))))>101) range=1270;
+        const int pad=(std::abs(int(value))*range+163835)/327670;
+        if(!pad) return 0;
+        return static_cast<std::int16_t>(value<0?-(5898+(pad*26870+64)/128):5898+(pad*26869+63)/127);
+    }
     void input_api(Cpu& cpu,std::uint32_t address) {
         constexpr std::uint32_t gamepad_type=0x0034148C,remote_type=0x003414F0;
         update_input();
@@ -1497,7 +1512,8 @@ struct Xbox::State {
             const auto& state=input->state(found->port);
             memory.store<std::uint32_t>(output,state.packet);memory.store<std::uint16_t>(output+4,state.buttons);
             for(unsigned i=0;i<8;++i) memory.store<std::uint8_t>(output+6+i,state.analog[i]);
-            for(unsigned i=0;i<4;++i) memory.store<std::uint16_t>(output+14+i*2,static_cast<std::uint16_t>(state.axes[i]));
+            for(unsigned i=0;i<4;++i) memory.store<std::uint16_t>(output+14+i*2,static_cast<std::uint16_t>(
+                host.gamecube_sticks?gamecube_axis(found->port,i,state.axes[i]):state.axes[i]));
             finish(cpu,8,0);return;
         }
         if(address==0x00342317) {
@@ -3189,6 +3205,51 @@ std::string check_services(Xbe& image,const std::filesystem::path& disc,const st
             memory.load<std::uint64_t>(scratch+0x608)==utc-static_cast<std::uint64_t>(std::int64_t(local_time_bias())*600000000),
             "original local-time conversion uses the host time zone");
     }
+    {
+        // Original pad reader, octagon and curve (23F590), fed by an SDL gamepad.
+        VirtualPad pad;Input pads(false,true,pad.id);s.input=&pads;
+        auto& cpu=issuer.cpu;cpu.kernel=&s.services;
+        using Stick=std::pair<int,int>;
+        const auto run=[&](std::uint32_t entry) {
+            cpu.registers[esp]=scratch+0x1800;memory.store<std::uint32_t>(scratch+0x1800,return_sentinel);
+            invoke_native(cpu,memory,entry);require(cpu.eip==return_sentinel,"original stick routine returns");
+        };
+        const auto point=[&](std::uint32_t address) {
+            const auto axis=[&](unsigned index) {return int(static_cast<std::int8_t>(memory.load<std::uint8_t>(address+index)));};
+            return Stick{axis(0),axis(1)};
+        };
+        const auto sticks=[&](int x,int y) {
+            for(int stick:{0,2}) {pad.axis(stick,static_cast<std::int16_t>(x));pad.axis(stick+1,static_cast<std::int16_t>(-y));}
+            std::this_thread::sleep_for(std::chrono::milliseconds(9));run(0x0023F590);
+            return std::array{point(0x00891ECA),point(0x00891ECC)};
+        };
+        // The same octagon and curve applied directly to a GameCube pad value.
+        const auto gamecube=[&](int x,int y,double range,std::uint32_t octagon) {
+            const auto unit=[&](int value) {return static_cast<std::uint8_t>(std::lround(value*range/32767));};
+            memory.store<std::uint8_t>(scratch+0x610,unit(x));memory.store<std::uint8_t>(scratch+0x611,unit(y));
+            memory.store<std::uint32_t>(scratch+0x1804,scratch+0x610);memory.store<std::uint32_t>(scratch+0x1808,octagon);
+            run(0x0023F3B0);return point(scratch+0x610);
+        };
+        const Stick none{0,0},full{60,0};
+        require(sticks(7900,0)[0]==none && sticks(8300,0)[0]!=none,"original stick response keeps Deluxe's dead zone");
+        s.host.gamecube_sticks=true;
+        for(int x=-32767;x<=32767;x+=5461) for(int y=-32767;y<=32767;y+=5461) {
+            const auto actual=sticks(x,y);
+            require(actual[0]==gamecube(x,y,100.8,0x00684078) && actual[1]==gamecube(x,y,91.7,0x00426EA8),
+                "GameCube stick response matches a GameCube pad");
+        }
+        require(sticks(3300,0)[0]==none && sticks(3500,0)[0]!=none,"GameCube stick response has only the GameCube dead zone");
+        // Calibrated in the game with Deluxe's response, then switched over.
+        constexpr std::int8_t calibrated[]={127,0,82,82,0,127,-82,82,-127,0,-82,-82,0,-127,82,-82};
+        for(unsigned i=0;i<16;++i) memory.store<std::uint8_t>(0x00684078+i,static_cast<std::uint8_t>(calibrated[i]));
+        const auto reaches=[&] {
+            return sticks(32767,0)[0]==full && sticks(-32767,0)[0]==Stick{-60,0} && sticks(0,32767)[0]==Stick{0,60} && sticks(0,-32767)[0]==Stick{0,-60};
+        };
+        require(reaches(),"GameCube stick response keeps full tilt after a calibration");
+        s.host.gamecube_sticks=false;
+        require(reaches(),"original stick response keeps full tilt after a calibration");
+        s.input=nullptr;
+    }
     require(call(301,{0xC000004A})==156,"suspend-count overflow maps to ERROR_SIGNAL_REFUSED");
     constexpr std::string_view name="\\Device\\CdRom0\\default.xbe";
     std::memcpy(memory.access(scratch+0x100,name.size()),name.data(),name.size());
@@ -3560,6 +3621,7 @@ void Xbox::performance_recording(bool enabled) {if(state_->audio) state_->audio-
 bool Xbox::movie_sync() const {return state_->movie_sync();}
 void Xbox::corrected_subtitles(bool enabled) {state_->host.corrected_subtitles=enabled;}
 void Xbox::classic_rolling_sound(bool enabled) {state_->host.classic_rolling_sound=enabled;}
+void Xbox::gamecube_sticks(bool enabled) {state_->host.gamecube_sticks=enabled;}
 // Hooks in E9180. request packs the caller's speed (low byte) and volume.
 std::uint32_t rolling_sound_mode(Cpu& cpu,std::uint32_t player) {
     auto* state=Xbox::State::running(cpu);
