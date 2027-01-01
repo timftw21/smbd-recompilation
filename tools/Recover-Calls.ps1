@@ -53,7 +53,7 @@ function Confirm-GameReachability($Batch) {
     $image=& $tool inspect (Join-Path $root 'data/local/default.xbe') | ConvertFrom-Json -AsHashtable
     if($LASTEXITCODE -ne 0 -or $image.sha256 -cne $Batch.sha256 -or $image.entry -cne $proof.entry -or
        $image.non_kernel_imports -ne '0x00000000') {throw 'Game graph does not match the verified image entries.'}
-    $nativeHeader=[IO.File]::ReadAllText((Join-Path $root 'src/native_guest_roots.h'))
+    $nativeHeader=[IO.File]::ReadAllText((Join-Path $root 'src/kernel/native_guest_roots.h'))
     $fixedRoots=@([regex]::Matches($nativeHeader,'0x[0-9A-F]{8}U') | ForEach-Object {$_.Value.TrimEnd('U')})
     if(@(Lost $fixedRoots $proof.fixed_native_roots).Count -or @(Lost $proof.fixed_native_roots $fixedRoots).Count -or
        @(Lost $image.tls.callbacks $proof.tls_callbacks).Count -or @(Lost $proof.tls_callbacks $image.tls.callbacks).Count) {

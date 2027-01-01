@@ -12,7 +12,7 @@ Current implementation
 
 The verified immediate frontend31200..31462 builds the plain XYZ, colour and
 UV quad layouts. One hook at313B0 (original bytesA174EF6D00) calls
-align_screen_rectangle in src/cpu.cpp before the original packet submission.
+align_screen_rectangle in src/cpu/cpu.cpp before the original packet submission.
 This includes folded tail-call bodies and every quad within a batched draw.
 There is no overlay caller address, sprite/texture ID or fixed screen size in
 the coverage policy. Original assets and caller descriptors stay unchanged.
@@ -101,7 +101,7 @@ depth -1, UVs (0,0) through (1,1). Evidence:
 
 The scene-copy producer omitted the legacy half-pixel screen-origin correction.
 The existing NV2A subpixel snapping and raster bias leave its upper/left edges
-inside the target. src/recompiler.cpp now corrects that producer's four position
+inside the target. src/recompiler/recompiler.cpp now corrects that producer's four position
 calls (0005B772, 0005B7CB, 0005B823, 0005B882) and four UV calls
 (0005B77B, 0005B7D7, 0005B832, 0005B88E). Each original call target/signature
 is checked during generation. Low positions subtract 0.5625; high positions

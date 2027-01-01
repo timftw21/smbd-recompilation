@@ -86,7 +86,7 @@ Real-ESRGAN realesr-animevideov3 model: https://github.com/xinntao/Real-ESRGAN
 The Upscaled HUD option embeds the unmodified release v0.2.5.0 checkpoint
 resources/upscaler/realesr-animevideov3.pth (SHA-256
 B8A8376811077954D82CA3FCF476F1AC3DA3E8A68A4F4D71363008000A18B75D). Its network
-is evaluated by native HLSL in src/shaders.cpp; no Real-ESRGAN source is bundled.
+is evaluated by native HLSL in src/shaders/shaders.cpp; no Real-ESRGAN source is bundled.
 
 BSD 3-Clause License
 
@@ -120,7 +120,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 AMD FidelityFX Super Resolution 1 (EASU/RCAS): https://github.com/GPUOpen-Effects/FidelityFX-FSR
-The upscaled-FMV shaders in src/shaders.cpp are a native HLSL adaptation of its
+The upscaled-FMV shaders in src/shaders/shaders.cpp are a native HLSL adaptation of its
 published algorithm; no FidelityFX source files are bundled.
 
 MIT License

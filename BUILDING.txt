@@ -152,6 +152,25 @@ growth, RGB565, bounds and D3D11 validation on hardware or WARP.
 The frontend provides persistent game-file, display, refresh-rate and audio
 settings. Broader gameplay coverage and compatibility remain in progress.
 
+Source layout
+
+  src/app/                    Game entry point, settings UI and Discord presence
+  src/audio/                  Mixer and rolling sounds
+  src/core/                   Files, disc images, XBE loading, subtitles and timing
+  src/cpu/                    CPU state, instruction helpers and call tracing
+  src/diagnostics/            Crash reporting and performance measurement
+  src/input/                  Controller input and scripted playback
+  src/installer/              Game file installation and platform installers
+  src/kernel/                 Xbox services, boot and native entry points
+  src/platform/               Host operating system interfaces
+  src/recompiler/             Instruction decoding and native code generation
+  src/shaders/                Shader sources, compiler and upscaler model
+  src/tool/                   Command line, extraction and CPU diagnostics
+  src/video/                  GPU commands, rendering and frame replay
+
+Headers live beside their implementations. Include a local header by name
+("file.h") and a header in another folder by its path from src ("core/file.h").
+
 Private outputs:
 
   data/local/                 Extracted media, disc inventory and executable

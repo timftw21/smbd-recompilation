@@ -16,7 +16,7 @@ already contains the native16:9 layout. Extending that layout to21:9 requires
 an extra21/16 in this separate projection's aspect: (4/3)*(21/16)=7/4.
 Using21/9 here would compensate twice for the native layout.
 
-src/recompiler.cpp now selects7/4 for that verified PUSH only when ultrawide
+src/recompiler/recompiler.cpp now selects7/4 for that verified PUSH only when ultrawide
 is active. Other aspect modes retain the original4/3 value. No individual
 sprite offsets, texture identifiers, vertices, scene cameras or shaders change.
 

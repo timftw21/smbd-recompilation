@@ -11,7 +11,7 @@ perspective camera to 21:9 without mapping its fixed pixel viewport. Its 3D
 frame, stage view and deferred 2D markers consequently used different spaces.
 The original UI canvas records also retained their 16:9 widths and safe bounds.
 
-Corrections in src/recompiler.cpp and src/xbox.cpp:
+Corrections in src/recompiler/recompiler.cpp and src/kernel/xbox.cpp:
 - Remove the blanket projection adjustment at 31563/3157B. Keep the original
   projection setter, including ordinary full-screen pixel-coordinate copies.
 - Use 4/7 instead of the native 3/4 at the five widescreen HUD scale calls:
@@ -121,7 +121,7 @@ start at846, beyond the original anchored16:9 viewport, but inside the
 extended21:9 view. Fonts use their own31200/313E0/31430/313B0 producers and
 do not pass through75400, explaining the missing coverage in the first fix.
 
-complete_screen_primitives in src/cpu.cpp now applies visibility once at
+complete_screen_primitives in src/cpu/cpu.cpp now applies visibility once at
 the shared313B0 completion, alongside the existing screen-edge alignment.
 It reads each complete quad using the actual XYZ/colour/UV stride. All four
 corners determine whether the original3/4 anchor transform hid the quad.

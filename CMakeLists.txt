@@ -398,23 +398,28 @@ FetchContent_Declare(zydis
     GIT_SUBMODULES dependencies/zycore)
 FetchContent_MakeAvailable(zydis)
 
-add_library(smbd-core STATIC src/file.cpp src/disc.cpp src/xbe.cpp src/crypto.cpp src/performance.cpp src/subtitles.cpp src/upscaler_model.cpp)
+add_library(smbd-core STATIC
+    src/core/file.cpp src/core/disc.cpp src/core/xbe.cpp src/core/crypto.cpp src/core/subtitles.cpp
+    src/diagnostics/performance.cpp src/shaders/upscaler_model.cpp)
 target_include_directories(smbd-core PUBLIC src PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 if(WIN32)
-    target_sources(smbd-core PRIVATE src/diagnostics.cpp)
+    target_sources(smbd-core PRIVATE src/diagnostics/diagnostics.cpp)
     target_compile_definitions(smbd-core PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
     target_link_libraries(smbd-core PRIVATE bcrypt psapi)
 else()
-    target_sources(smbd-core PRIVATE src/diagnostics_posix.cpp)
+    target_sources(smbd-core PRIVATE src/diagnostics/diagnostics_posix.cpp)
     find_package(OpenSSL REQUIRED)
     target_link_libraries(smbd-core PRIVATE OpenSSL::Crypto)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        target_sources(smbd-core PRIVATE src/host_posix.cpp)
+        target_sources(smbd-core PRIVATE src/platform/host_posix.cpp)
         target_link_libraries(smbd-core PUBLIC smbd-dxvk-headers Threads::Threads)
     endif()
 endif()
 
-add_executable(smbd-tool src/tool.cpp src/pipeline.cpp src/decoder.cpp src/recompiler.cpp src/batch.cpp src/installation.cpp)
+add_executable(smbd-tool
+    src/tool/tool.cpp src/tool/pipeline.cpp
+    src/recompiler/decoder.cpp src/recompiler/recompiler.cpp src/recompiler/batch.cpp
+    src/installer/installation.cpp)
 target_include_directories(smbd-tool PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(smbd-tool PRIVATE smbd-core Zydis)
 if(MSVC)
@@ -426,9 +431,9 @@ if(MSVC)
 endif()
 
 if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_library(smbd-shaders STATIC src/shaders.cpp src/vertex_program.cpp)
+    add_library(smbd-shaders STATIC src/shaders/shaders.cpp src/shaders/vertex_program.cpp)
     target_link_libraries(smbd-shaders PUBLIC smbd-core)
-    target_sources(smbd-tool PRIVATE src/shader_compiler.cpp)
+    target_sources(smbd-tool PRIVATE src/shaders/shader_compiler.cpp)
     target_link_libraries(smbd-tool PRIVATE smbd-shaders)
     if(WIN32)
         target_link_libraries(smbd-tool PRIVATE d3dcompiler)
@@ -451,7 +456,7 @@ if(SMBD_BATCH)
     endif()
     if(WIN32)
         enable_language(ASM_MASM)
-        set(helper_sources "${SMBD_BATCH}.asm" src/cpu_floating.asm)
+        set(helper_sources "${SMBD_BATCH}.asm" src/cpu/cpu_floating.asm)
         if(CMAKE_GENERATOR MATCHES "^Ninja")
             set(CMAKE_ASM_MASM_COMPILE_OBJECT "<CMAKE_ASM_MASM_COMPILER> <DEFINES> <INCLUDES> /c /Fo<OBJECT> <FLAGS>")
             foreach(assembly IN LISTS helper_sources)
@@ -462,7 +467,7 @@ if(SMBD_BATCH)
         endif()
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         enable_language(ASM)
-        set(helper_sources "${SMBD_BATCH}.S" src/cpu_floating.S)
+        set(helper_sources "${SMBD_BATCH}.S" src/cpu/cpu_floating.S)
         include(cmake/dxvk-native.cmake)
     else()
         message(FATAL_ERROR "Compiling native CPU batches requires Windows x64 or Linux x86-64.")
@@ -471,18 +476,18 @@ if(SMBD_BATCH)
         "${SMBD_BATCH}.[0-9][0-9].cpp" "${SMBD_BATCH}.[0-9][0-9][0-9].cpp")
     # Keep C++ dependency flags out of MASM's command line.
     add_library(smbd-helpers OBJECT ${helper_sources})
-    add_library(smbd-cpu STATIC "${SMBD_BATCH}" ${shards} src/cpu.cpp src/floating.cpp)
+    add_library(smbd-cpu STATIC "${SMBD_BATCH}" ${shards} src/cpu/cpu.cpp src/cpu/floating.cpp)
     if(shards AND WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT SMBD_CPU_PROFILE)
         # Parse the shared helpers once per small group of generated functions.
         # Keep hand-written code, registry and profile instrumentation separate.
         set_target_properties(smbd-cpu PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 8)
-        set_source_files_properties("${SMBD_BATCH}" src/cpu.cpp src/floating.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+        set_source_files_properties("${SMBD_BATCH}" src/cpu/cpu.cpp src/cpu/floating.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
     endif()
     # Registry and runtime dispatch changes must not invalidate guest ThinLTO imports.
     if(shards AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        set_property(SOURCE "${SMBD_BATCH}" src/cpu.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-fno-lto>")
+        set_property(SOURCE "${SMBD_BATCH}" src/cpu/cpu.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-fno-lto>")
     endif()
-    target_precompile_headers(smbd-cpu PRIVATE <cpu.h>)
+    target_precompile_headers(smbd-cpu PRIVATE <cpu/cpu.h>)
     if(CMAKE_GENERATOR MATCHES "^Ninja")
         set_property(TARGET smbd-cpu PROPERTY JOB_POOL_COMPILE cpu_compile)
     endif()
@@ -493,7 +498,7 @@ if(SMBD_BATCH)
         target_compile_options(smbd-cpu PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/utf-8>"
             "$<IF:$<CXX_COMPILER_ID:Clang>,-Wno-unused-label,/wd4102>")
     endif()
-    target_sources(smbd-tool PRIVATE src/cpu_diagnostics.cpp)
+    target_sources(smbd-tool PRIVATE src/tool/cpu_diagnostics.cpp)
     if(WIN32)
         include(cmake/ui-dependencies.cmake)
         set(smbd_sdl SDL3::SDL3-static)
@@ -509,22 +514,24 @@ if(SMBD_BATCH)
         find_package(JPEG REQUIRED)
         set(smbd_image_libs PNG::PNG JPEG::JPEG)
     endif()
-    add_library(smbd-ui STATIC src/settings.cpp src/discord.cpp
+    add_library(smbd-ui STATIC src/app/settings.cpp src/app/discord.cpp
         "${imgui_SOURCE_DIR}/imgui.cpp" "${imgui_SOURCE_DIR}/imgui_draw.cpp"
         "${imgui_SOURCE_DIR}/imgui_tables.cpp" "${imgui_SOURCE_DIR}/imgui_widgets.cpp"
         "${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp" "${SMBD_IMGUI_DX11}")
     target_include_directories(smbd-ui PUBLIC "${imgui_SOURCE_DIR}" "${imgui_SOURCE_DIR}/backends")
     target_link_libraries(smbd-ui PUBLIC smbd-core smbd-input ${smbd_sdl} PRIVATE ${smbd_d3d} ${smbd_ui_libs})
-    add_library(smbd-video STATIC src/render.cpp src/antialiasing.cpp src/interface_upscaler.cpp src/gpu.cpp src/frame_replay.cpp)
+    add_library(smbd-video STATIC
+        src/video/render.cpp src/video/antialiasing.cpp src/video/interface_upscaler.cpp
+        src/video/gpu.cpp src/video/frame_replay.cpp)
     target_link_libraries(smbd-video PUBLIC smbd-shaders PRIVATE ${smbd_d3d} ${smbd_sdl} ${smbd_image_libs})
     if(WIN32)
         target_precompile_headers(smbd-video PRIVATE <d3d11.h> <wrl/client.h> <filesystem> <format> <algorithm> <map> <vector>)
     endif()
-    add_library(smbd-input STATIC src/input.cpp)
+    add_library(smbd-input STATIC src/input/input.cpp)
     target_link_libraries(smbd-input PUBLIC smbd-core ${smbd_sdl})
-    add_library(smbd-audio STATIC src/audio.cpp src/rolling.cpp)
+    add_library(smbd-audio STATIC src/audio/audio.cpp src/audio/rolling.cpp)
     target_link_libraries(smbd-audio PUBLIC smbd-core ${smbd_sdl})
-    add_library(smbd-kernel STATIC src/xbox.cpp src/boot.cpp)
+    add_library(smbd-kernel STATIC src/kernel/xbox.cpp src/kernel/boot.cpp)
     target_include_directories(smbd-kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     target_link_libraries(smbd-kernel PUBLIC smbd-core smbd-video smbd-input smbd-audio PRIVATE ${smbd_network_libs})
     if(MSVC)
@@ -538,13 +545,13 @@ if(SMBD_BATCH)
         target_compile_definitions(smbd-tool PRIVATE SMBD_COMPILED_SHADERS=1)
         target_link_libraries(smbd-tool PRIVATE smbd-shader-bank)
         if(WIN32)
-            add_executable(smbd WIN32 src/main.cpp)
+            add_executable(smbd WIN32 src/app/main.cpp)
             target_link_options(smbd PRIVATE /ENTRY:wmainCRTStartup)
             enable_language(RC)
             target_sources(smbd PRIVATE resources/smbd.rc)
             target_include_directories(smbd PRIVATE resources)
         else()
-            add_executable(smbd src/main.cpp)
+            add_executable(smbd src/app/main.cpp)
             add_custom_command(TARGET smbd POST_BUILD
                 COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:smbd>/resources" "$<TARGET_FILE_DIR:smbd>/knowledge"
                 COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/resources/smbd.png" "$<TARGET_FILE_DIR:smbd>/resources/smbd.png"
@@ -579,7 +586,10 @@ endif()
 if(WIN32 AND SMBD_INSTALLER_PAYLOAD AND SMBD_INSTALLER_MANIFEST)
     enable_language(RC)
     configure_file(resources/installer.rc.in generated/installer.rc @ONLY)
-    add_executable(smbd-setup WIN32 src/installer.cpp src/installation.cpp src/file.cpp src/disc.cpp src/xbe.cpp src/crypto.cpp src/diagnostics.cpp
+    add_executable(smbd-setup WIN32
+        src/installer/installer.cpp src/installer/installation.cpp
+        src/core/file.cpp src/core/disc.cpp src/core/xbe.cpp src/core/crypto.cpp
+        src/diagnostics/diagnostics.cpp
         resources/smbd.rc resources/installer.manifest "${CMAKE_CURRENT_BINARY_DIR}/generated/installer.rc")
     set_property(TARGET smbd-setup PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_include_directories(smbd-setup PRIVATE src resources "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -600,7 +610,9 @@ elseif(SMBD_LINUX_INSTALLER)
     find_library(SMBD_LZMA_STATIC NAMES liblzma.a REQUIRED)
     enable_language(ASM)
     configure_file(resources/installer-payload.S.in generated/installer-payload.S @ONLY)
-    add_executable(smbd-setup src/installer_linux.cpp src/installation.cpp "${CMAKE_CURRENT_BINARY_DIR}/generated/installer-payload.S"
+    add_executable(smbd-setup
+        src/installer/installer_linux.cpp src/installer/installation.cpp
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/installer-payload.S"
         "${imgui_SOURCE_DIR}/imgui.cpp" "${imgui_SOURCE_DIR}/imgui_draw.cpp" "${imgui_SOURCE_DIR}/imgui_tables.cpp"
         "${imgui_SOURCE_DIR}/imgui_widgets.cpp" "${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp"
         "${imgui_SOURCE_DIR}/backends/imgui_impl_sdlrenderer3.cpp")
@@ -678,7 +690,7 @@ if(TARGET smbd-cpu AND SMBD_CPU_PROFILE)
         endif()
         file(REAL_PATH "${SMBD_CPU_PROFILE}" cpu_profile)
         target_compile_options(smbd-cpu PRIVATE "$<$<CONFIG:Release>:-fprofile-use=${cpu_profile};-Werror=profile-instr-out-of-date>")
-        set_property(SOURCE "${SMBD_BATCH}" ${shards} src/cpu.cpp src/floating.cpp
+        set_property(SOURCE "${SMBD_BATCH}" ${shards} src/cpu/cpu.cpp src/cpu/floating.cpp
             APPEND PROPERTY OBJECT_DEPENDS "${cpu_profile}")
     endif()
 endif()

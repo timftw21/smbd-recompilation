@@ -194,8 +194,9 @@ try {
     # shader input, generator source and generated bank still matches.
     $shaderBank = Join-Path $root 'build\generated\shader_bank.cpp'
     $shaderCache = Join-Path $root 'build\generated\shader-cache.json'
-    $shaderInputs = @('src\shaders.cpp', 'src\shaders.h', 'src\vertex_program.cpp', 'src\vertex_program.h',
-        'src\shader_compiler.cpp', 'src\upscaler_model.cpp', 'src\upscaler_model.h',
+    $shaderInputs = @('src\shaders\shaders.cpp', 'src\shaders\shaders.h',
+        'src\shaders\vertex_program.cpp', 'src\shaders\vertex_program.h',
+        'src\shaders\shader_compiler.cpp', 'src\shaders\upscaler_model.cpp', 'src\shaders\upscaler_model.h',
         'resources\upscaler\realesr-animevideov3.pth', 'data\local\default.xbe')
     $shaderInputs += @(Get-ChildItem -LiteralPath 'data/local/media' -Filter '*.xvu' -Recurse -File | ForEach-Object FullName)
     $fingerprint = Get-BuildFingerprint ($shaderInputs | Sort-Object)

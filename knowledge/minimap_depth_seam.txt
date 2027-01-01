@@ -22,7 +22,7 @@ a vertical sliver of map geometry through. The same old pixel-centre convention
 predates the recent ultrawide changes. Native reproduction matches both captured
 rectangle vertex payloads exactly before the correction.
 
-src/recompiler.cpp corrects the shared rectangle setup at1482AE, after the five
+src/recompiler/recompiler.cpp corrects the shared rectangle setup at1482AE, after the five
 input floats have been copied into private stack/register storage. It converts
 the legacy pixel-centre rectangle to pixel edges and rounds outward by1/16 pixel.
 Camera-space deltas use the actual projection and SDK viewport dimensions:

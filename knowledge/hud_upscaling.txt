@@ -19,7 +19,7 @@ Assets
 Identifying HUD/menu draws (executable evidence)
 - The original immediate frontend 31200..31462 completes every sprite, font,
   outlined-text and overlay quad batch at 313B0; complete_screen_primitives in
-  src/cpu.cpp already runs there (knowledge/ultrawide_hud.txt). Its vertex
+  src/cpu/cpu.cpp already runs there (knowledge/ultrawide_hud.txt). Its vertex
   format word at 6DE3E0 selects the stride; 0x2000/0x4000 are texture
   coordinate sets 0/1 (0x2200: 20 bytes, 0x2A00: 24, 0x6200: 28).
 - SDK SetTexture 31E4A0 (pattern-derived name) stores the stage's texture at
@@ -40,12 +40,12 @@ Model
 - It is a PyTorch zip (stored entries, data descriptors). data.pkl was read once
   with a whitelist-only unpickler (OrderedDict, _rebuild_tensor_v2,
   FloatStorage); no code was executed. Tensor order and storage keys are in
-  src/upscaler_model.cpp; the C++ reader uses only the central directory.
+  src/shaders/upscaler_model.cpp; the C++ reader uses only the central directory.
 - SRVGGNetCompact: conv 3->64, PReLU, 16 x (conv 64->64, PReLU), conv 64->48,
   pixel shuffle x4 (channel c*16+i*4+j -> colour c, row i, column j), plus the
   nearest-upsampled input, clamped to [0,1]. 621,424 float32 parameters.
 
-GPU implementation (src/interface_upscaler.cpp, cs_5_0 shaders in shaders.cpp)
+GPU implementation (src/video/interface_upscaler.cpp, cs_5_0 shaders in shaders.cpp)
 - classify: largest premultiplied RGBA step between neighbours and whether
   any alpha is below 1. Steps >= 0.4 use the network; glows and gradients
   (<= 0.34 in captured textures) and textures under 8 texels use a clamped
@@ -116,7 +116,7 @@ Linux / Steam Deck portability (2026-11-17)
   typed R32_UINT RWBuffer<uint> with the InterlockedMax intrinsic on an
   element, which fxc and vkd3d both accept; groupshared atomics were
   already accepted. All 44 built-in shaders compile with vkd3d in ~9.5 min.
-- The POSIX ComPtr (src/com_ptr.h) overloads operator& to release and
+- The POSIX ComPtr (src/platform/com_ptr.h) overloads operator& to release and
   return T**, unlike WRL's ComPtrRef. Taking a ComPtr's address for storage
   uses std::addressof.
 - Desktop Linux (WSL2 Ubuntu 24.04, clang 19, DXVK Native, Mesa llvmpipe):

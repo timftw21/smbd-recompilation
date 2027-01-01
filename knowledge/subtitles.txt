@@ -27,7 +27,7 @@ Japanese heart code 84 D6, used throughout the Japanese scripts; the
 parallel English lines end in "!".
 
 Corrections (Enhancements / Corrected subtitles, setting corrected_subtitles,
-default on). src/subtitles.cpp holds 32 splice edits and 10 label-pointer
+default on). src/core/subtitles.cpp holds 32 splice edits and 10 label-pointer
 updates for 15 scripts, keyed by each script's size and SHA-256. They apply
 only to a complete read at offset 0 of an unmodified original, on the
 synchronous, uncached asynchronous and cached asynchronous read paths; the

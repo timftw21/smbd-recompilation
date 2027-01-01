@@ -26,7 +26,7 @@ Cause (executable and capture evidence)
   all show the lines.
 
 Fix
-- complete_screen_primitives (src/cpu.cpp) reports, for every frontend quad
+- complete_screen_primitives (src/cpu/cpu.cpp) reports, for every frontend quad
   whose UVs form a texture-space rectangle (any screen rotation), that
   rectangle per UV set. The report is keyed by the quad's vertex bytes
   (interface_quad_identity); 313B0 submits those bytes unchanged as the
