@@ -348,6 +348,44 @@ void frame_ranking_camera_view(Cpu& cpu,Memory& memory,void (*update)(Cpu&,Memor
     update(cpu,memory);
 }
 
+// 67F00 integrates left-stick orbit/distance and right-stick pan before
+// building the view. Keep the original clamping, signed shifts and angle
+// wrap in that routine. Only its four inputs feed back into the next tick.
+struct ViewControls {
+    std::uint32_t distance;
+    std::array<std::uint16_t,3> angles;
+};
+void frame_sample_view(FloatingState& state,Memory& memory,const ViewControls& base) {
+    HostFloatingScope host(state);
+    const auto distance=std::lerp(std::bit_cast<float>(base.distance),
+        std::bit_cast<float>(memory.load<std::uint32_t>(0x709474)),frame_step.phase);
+    memory.store<std::uint32_t>(0x709474,std::bit_cast<std::uint32_t>(distance));
+    for(unsigned i=0;i<base.angles.size();++i) {
+        const auto address=0x70948A+2*i;
+        const auto turn=static_cast<std::int16_t>(memory.load<std::uint16_t>(address)-base.angles[i]);
+        memory.store<std::uint16_t>(address,base.angles[i]+static_cast<int>(turn*frame_step.phase));
+    }
+}
+void frame_stage_view(Cpu& cpu,Memory& memory,void (*update)(Cpu&,Memory&,const ViewControls*)) {
+    const auto stack=cpu.registers[esp];
+    if(frame_step.logic) {
+        struct Restore {float delta=frame_step.delta; ~Restore(){frame_step.delta=delta;}} restore;
+        frame_step.delta=1;
+        update(cpu,memory,nullptr);
+        if(frame_step.phase==0) return;
+        cpu.registers[esp]=stack;
+    }
+    // A scene can cross a tick and still have a fractional remainder. Run
+    // the stick response from the committed controls, build the original
+    // camera at that fraction, then keep just the resulting pose for 67CF0.
+    ViewControls base{};
+    base.distance=memory.load<std::uint32_t>(0x709474);
+    std::memcpy(base.angles.data(),memory.access(0x70948A,6),6);
+    update(cpu,memory,&base);
+    memory.store<std::uint32_t>(0x709474,base.distance);
+    std::memcpy(memory.access(0x70948A,6),base.angles.data(),6);
+}
+
 void frame_reset_camera_shake(std::uint32_t camera) {
     const auto offset=camera-0x73F1A0U;
     if(offset<5*0x28C && offset%0x28C==0) camera_shakes[offset/0x28C]={};
@@ -927,10 +965,12 @@ struct MotionSample {
     struct Pose {
         bool active=false;
         std::array<std::byte,ball_stride> record;
-        std::array<std::byte,16> orientation;
+        std::array<float,4> orientation;
         std::uint32_t ape=0,ape_flags=0;
     };
     std::array<Pose,8> poses;
+    std::array<std::byte,0x28> goal_response;
+    std::uint32_t goal_flags=0;
     bool world=false;
     std::array<std::byte,4*0x3C+12> tilt;
 };
@@ -1007,14 +1047,14 @@ void frame_restore_motion(Memory& memory) {
     }
     for(unsigned i=0;i<motion.poses.size();++i) {
         auto& pose=motion.poses[i];
-        if(!pose.active) continue;
         const auto ball=ball_base+i*ball_stride;
-        std::memcpy(memory.access(ball,ball_stride),pose.record.data(),ball_stride);
+        if(pose.active) std::memcpy(memory.access(ball,ball_stride),pose.record.data(),ball_stride);
         if(pose.ape && pose.ape==memory.load<std::uint32_t>(ball+0x104)) {
-            memory.store<std::uint32_t>(pose.ape+0x248,pose.ape_flags);
+            if(pose.active) memory.store<std::uint32_t>(pose.ape+0x248,pose.ape_flags);
             std::memcpy(memory.access(pose.ape+0x288,16),pose.orientation.data(),16);
         }
         pose.active=false;
+        pose.ape=0;
     }
 }
 bool frame_fixed_balls(Memory& memory) {
@@ -1029,6 +1069,37 @@ bool frame_fixed_balls(Memory& memory) {
         playing|=state==5 || frame_continuous_ball(state); // 8E120 enters goal motion (6) on the next tick.
     }
     return playing;
+}
+bool frame_begin_goal_turn(Memory& memory,std::uint32_t ape,std::uint32_t ball) {
+    if(frame_step.phase==0 || memory.load<std::uint16_t>(ape+0x86)!=0x0303 ||
+       ball-ball_base>=8*ball_stride || memory.load<std::uint8_t>(ball+3)!=6 ||
+       memory.load<std::uint32_t>(ball+0x104)!=ape || !frame_fixed_balls(memory)) return false;
+    // 88CA0 changes BALL flags and relative rotation in place. A scene
+    // that also crossed a tick must keep its committed BALL and APE flags.
+    auto& pose=motion.poses[(ball-ball_base)/ball_stride];
+    pose.ape=ape;
+    std::memcpy(pose.orientation.data(),memory.access(ape+0x288,16),16);
+    std::memcpy(motion.goal_response.data(),memory.access(ball+0x98,0x28),0x28);
+    motion.goal_flags=memory.load<std::uint32_t>(ape+0x248);
+    return true;
+}
+void frame_sample_goal_turn(FloatingState& state,Memory& memory,std::uint32_t ape,std::uint32_t ball) {
+    std::memcpy(memory.access(ball+0x98,0x28),motion.goal_response.data(),0x28);
+    memory.store<std::uint32_t>(ape+0x248,motion.goal_flags);
+    // 89070 chooses a correction direction *after* A3059. A short spin
+    // can be cancelled entirely by its snap branch. Take the original
+    // combined angular velocity along its short arc for this scene.
+    HostFloatingScope host(state);
+    const auto& start=motion.poses[(ball-ball_base)/ball_stride].orientation;
+    std::array<float,4> end;
+    std::memcpy(end.data(),memory.access(ape+0x288,16),16);
+    double dot=0;
+    for(unsigned i=0;i<4;++i) dot+=double(start[i])*end[i];
+    const auto angle=std::acos(std::min(1.0,std::abs(dot)));
+    const auto weight=[&](double t) {return angle==0?t:std::sin(t*angle)/std::sin(angle);};
+    const auto a=weight(1.0-frame_step.phase),b=std::copysign(weight(frame_step.phase),dot);
+    for(unsigned i=0;i<4;++i) end[i]=static_cast<float>(a*start[i]+b*end[i]);
+    std::memcpy(memory.access(ape+0x288,16),end.data(),16);
 }
 float frame_world_step(Memory& memory) {
     if(!frame_fixed_balls(memory)) return frame_step.delta;

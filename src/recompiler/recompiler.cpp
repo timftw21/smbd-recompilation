@@ -592,6 +592,36 @@ public:
                     "    } else {\n";
             vector_write(operands[0],"_mm_add_ss("+left+','+right+')');body << "    }\n}\n";return;
         }
+        if(instruction.address==0x9D9D3 || instruction.address==0x9DA5F) {
+            // Goal controller 3:3 only turns. Evaluate its complete turn and
+            // the ensuing steering limit together, before animation/events.
+            const bool before=instruction.address==0x9D9D3;
+            if(hex_bytes(Bytes(instruction.bytes).first(ins.length))!=(before?"8B9648020000":"56"))
+                throw std::runtime_error("Original ape controller boundary differs");
+            if(before) {
+                body << "    if(!frame_step.logic && frame_begin_goal_turn(memory,esi,edi)) { frame_turn=true; frame_step={}; }\n";
+            } else {
+                // 9DA59's quaternion argument is still on the stack. Drop it
+                // before repeating just the turn for a tick's remainder.
+                body << "    if(frame_turn) { frame_step=frame_scene; frame_sample_goal_turn(cpu.floating,memory,esi,edi); }\n"
+                        "    else if(frame_step.logic && frame_begin_goal_turn(memory,esi,edi)) {\n"
+                        "        frame_turn=true; frame_step={}; esp+=4U; goto " << label(0x9D9D3) << ";\n    }\n";
+            }
+        }
+        if(entry==0x67F00) {
+            // Stage Overview. Only the rule pass advances stage animation,
+            // the view timer and the two counters at 6812A..68137.
+            if(instruction.address==0x67F03 || instruction.address==0x67F34 || instruction.address==0x6812A) {
+                const auto bytes=instruction.address==0x67F03?"E828780100":instruction.address==0x67F34?"F30F110564535700":"A1D0926C00";
+                if(hex_bytes(Bytes(instruction.bytes).first(ins.length))!=bytes) throw std::runtime_error("Original VIEW update differs");
+                body << "    if(frame_view) goto " << label(instruction.address==0x6812A?0x6813C:next) << ";\n";
+            }
+            if(instruction.address==0x67FEF) {
+                if(instruction.target()!=0x27F60) throw std::runtime_error("Original VIEW camera setup differs");
+                body << "    if(frame_view) frame_sample_view(cpu.floating,memory,*frame_view);\n"
+                        "    else if(frame_step.phase>0) goto " << label(0x6812A) << ";\n";
+            }
+        }
         // These counters measure game time; all following flag consumers are
         // independent TESTs or loop arithmetic, not the omitted INC/DEC flags.
         if(instruction.address==0x586B4) {
@@ -2076,7 +2106,11 @@ LoweredFunction lower(const Function& function) {
     if(function.entry==0x13C80) out << "void native_sample_goals(Cpu&,Memory&);\n";
     if(function.entry==0xA8000) out << "void frame_reset_world();\n";
     if(function.entry==0xA8060) out << "float frame_world_step(Memory&);\n";
-    if(function.entry==0x88CA0 || function.entry==0x89070 || function.entry==0x7F2F0) out << "bool frame_fixed_balls(Memory&);\n";
+    if(function.entry==0x9D9A0) out <<
+        "bool frame_begin_goal_turn(Memory&,std::uint32_t,std::uint32_t);\n"
+        "void frame_sample_goal_turn(FloatingState&,Memory&,std::uint32_t,std::uint32_t);\n";
+    const bool ape_heading=function.entry==0x88CA0 || function.entry==0x89070 || function.entry==0xA2F50;
+    if(ape_heading || function.entry==0x7F2F0) out << "bool frame_fixed_balls(Memory&);\n";
     if(function.entry==0x8C330) out <<
         "void guest_0008FE80(Cpu&,Memory&);\nvoid guest_0008A2C0(Cpu&,Memory&);\nvoid guest_0008D530(Cpu&,Memory&);\n"
         "bool frame_fixed_balls(Memory&);\n"
@@ -2095,6 +2129,10 @@ LoweredFunction lower(const Function& function) {
     const bool text_update=function.entry==0x6BB60,text_draw=function.entry==0x6B520;
     const bool camera_update=function.entry==0xB3BA0 || function.entry==0xB00D0;
     const bool camera_shake=function.entry==0xAE130;
+    const bool stage_view=function.entry==0x67F00;
+    if(stage_view) out << "struct ViewControls;\n"
+        "void frame_sample_view(FloatingState&,Memory&,const ViewControls&);\n"
+        "void frame_stage_view(Cpu&,Memory&,void (*)(Cpu&,Memory&,const ViewControls*));\n";
     const auto banana_update=banana_draw_update(function.entry);
     if(banana_update) out << "void frame_banana_draw(Cpu&,Memory&,void (*)(Cpu&,Memory&),void (*)(Cpu&,Memory&),bool);\n";
     const char* ranking_camera=function.entry==0x264DF0?"frame_ranking_camera_step":function.entry==0xB74C0?"frame_ranking_camera_view":nullptr;
@@ -2105,10 +2143,11 @@ LoweredFunction lower(const Function& function) {
     if(ranking_camera) out << "void " << ranking_camera << "(Cpu&,Memory&,void (*)(Cpu&,Memory&));\n";
     out << "void guest_" << std::format("{:08X}", function.entry);
     if(pose_sampler) out << "_sampled";
-    if(text_update || text_draw || camera_update || camera_shake || ranking_camera || banana_update) out << "_source";
+    if(text_update || text_draw || camera_update || camera_shake || stage_view || ranking_camera || banana_update) out << "_source";
     out << "(Cpu& cpu, [[maybe_unused]] Memory& memory";
     if(pose_sampler) out << ", const std::uint32_t* frame_sampled_pose";
     if(text_update) out << ", bool frame_text_style, bool frame_text_placement";
+    if(stage_view) out << ", const ViewControls* frame_view";
     if(camera_shake) out << ", bool frame_shake_step, bool frame_shake_draw, std::uint32_t frame_shake_sample";
     out << ") {\n";
     if(function.entry==game_dispatcher) out<<"    if(cpu.dispatcher_entered) *cpu.dispatcher_entered=true;\n";
@@ -2119,11 +2158,15 @@ LoweredFunction lower(const Function& function) {
                "    const auto rolling_request=(memory.load<std::uint32_t>(cpu.registers[smbd::esp]+8)&0xFFU)|\n"
                "        (memory.load<std::uint32_t>(cpu.registers[smbd::esp]+12)&0xFFU)<<8;\n"
                "    const auto rolling_mode=rolling_sound_mode(cpu,rolling_player);\n";
-    if(function.entry==0x88CA0 || function.entry==0x89070) {
-        if(hex_bytes(Bytes(function.instructions.at(function.entry).bytes).first(6))!=
-           (function.entry==0x88CA0?"83EC440F57C0":"83EC348B4424"))
+    if(function.entry==0x9D9A0)
+        out << "    const auto frame_scene=frame_step; bool frame_turn=false;\n";
+    if(ape_heading) {
+        const std::string_view signature=function.entry==0x88CA0?"83EC440F57C0":function.entry==0x89070?"83EC348B4424":"568B742408";
+        if(hex_bytes(Bytes(function.instructions.at(function.entry).bytes).first(signature.size()/2))!=signature)
             throw std::runtime_error("Original ape heading entry differs");
-        // 8B490 reads the ape's orientation for steering on the following tick.
+        // 9D9E4 runs the goal turn before recovery and steering. All three
+        // work from the same restored orientation, so each needs the full
+        // tick on commit and the elapsed fraction on a preview.
         out << "    struct FrameApeStep { FrameStep saved=frame_step; ~FrameApeStep() { frame_step=saved; } } frame_ape_step;\n"
                "    if(frame_fixed_balls(memory)) { frame_step.delta=frame_step.logic?1:frame_step.phase;frame_step.previous_phase=0; }\n";
     }
@@ -2189,7 +2232,7 @@ LoweredFunction lower(const Function& function) {
     if(function.entry==0x13C80) out << "    native_sample_goals(cpu,memory);\n";
     // Legacy rule/controller services have no render submissions of their own.
     // Their registered drawing callbacks remain in the per-render-frame path.
-    constexpr std::uint32_t legacy_updates[]={0x27C220,0x260CF0,0x13C80,0x11F60,0x23F8D0,0xF8F90,0x67F00,0x994B0,0xEA950,0x610E0,0x72350,
+    constexpr std::uint32_t legacy_updates[]={0x27C220,0x260CF0,0x13C80,0x11F60,0x23F8D0,0xF8F90,0x994B0,0xEA950,0x610E0,0x72350,
         0x4DB90,0x8B9D0,0x8B5B0,0x9ABE0,
         0x8BD80,0x115B80,0x127270,0x1A6350,0x1A5070,0x22CC50};
     if(std::ranges::find(legacy_updates,function.entry)!=std::end(legacy_updates)) {
@@ -2268,6 +2311,10 @@ LoweredFunction lower(const Function& function) {
     if(text_draw) {
         result.timing_entry="    frame_text_box_draw(cpu,memory,guest_0006B520_source);\n";
         out << "void guest_0006B520(Cpu& cpu,Memory& memory) {\n" << result.timing_entry << "}\n";
+    }
+    if(stage_view) {
+        result.timing_entry="    frame_stage_view(cpu,memory,guest_00067F00_source);\n";
+        out << "void guest_00067F00(Cpu& cpu,Memory& memory) {\n" << result.timing_entry << "}\n";
     }
     if(camera_update) {
         const auto guest="guest_"+std::format("{:08X}",function.entry);
