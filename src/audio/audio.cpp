@@ -15,6 +15,14 @@
 
 namespace smbd {
 namespace {
+// 3399FD stores the scaled frequency as a float before 33C2B8 converts
+// log2 to integer pitch units. Convert once on a voice change, never per sample.
+double playback_step(std::uint32_t hz) {
+    if(hz==48000) return 1;
+    const float ratio=static_cast<float>(hz)*(1.0f/48000.0f);
+    const double pitch=std::nearbyint(4096*std::log2(double(ratio)));
+    return std::exp2(pitch/4096);
+}
 constexpr int steps[]={7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,
     107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,
     1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,
@@ -127,7 +135,7 @@ std::uint32_t Audio::create(AudioFormat format,AudioBus bus,std::uint32_t input_
         throw std::runtime_error("Invalid audio input mix bin");
     validate(format,bus!=AudioBus::none);StreamLock lock(stream_);
     for(unsigned i=0;i<voices_.size();++i) if(!voices_[i].used) {
-        auto& value=voices_[i];value=Voice{};value.format=format;value.step=format.rate/48000.0;
+        auto& value=voices_[i];value=Voice{};value.format=format;value.step=playback_step(format.rate);
         value.used=true;value.bus=bus;value.input_bin=input_bin;value.bin_gains.fill(1);return i+1;
     }
     throw std::runtime_error("Native audio voice capacity exhausted");
@@ -165,7 +173,7 @@ void Audio::bind(std::uint32_t id,std::span<const std::byte> bytes,std::uint32_t
 }
 void Audio::format(std::uint32_t id,AudioFormat format) {
     StreamLock lock(stream_);auto& value=voice(id);validate(format,value.bus!=AudioBus::none);
-    if(value.format==format) {value.step=format.rate/48000.0;return;}
+    if(value.format==format) {value.step=playback_step(format.rate);return;}
     const auto bytes=[&](std::uint32_t count){return count/(value.format.tag==0x69?64:1)*value.format.block_align;};
     // The bound size is memory capacity; only complete codec blocks are playable.
     // Default regions can include allocation padding after the last block.
@@ -176,7 +184,7 @@ void Audio::format(std::uint32_t id,AudioFormat format) {
     const auto loop_frames=count(bytes(value.loop_start+value.loop_frames))-loop_start;
     const auto cursor_bytes=bytes(static_cast<std::uint32_t>(value.cursor));
     const auto cursor=cursor_bytes/format.block_align*(format.tag==0x69?64:1);
-    value.format=format;value.step=format.rate/48000.0;value.cached_block=UINT32_MAX;
+    value.format=format;value.step=playback_step(format.rate);value.cached_block=UINT32_MAX;
     value.environment_history={};
     value.play_start=play_start;value.play_frames=play_frames;value.loop_start=loop_start;value.loop_frames=loop_frames;
     value.cursor=std::min(cursor,play_frames);
@@ -282,7 +290,7 @@ void Audio::frequency(std::uint32_t id,std::uint32_t hz) {
     StreamLock lock(stream_);auto& value=voice(id);
     if(!hz) hz=value.format.rate;
     if(hz<100 || hz>200000) throw std::runtime_error("Audio frequency is outside 100..200000");
-    value.step=hz/48000.0;
+    value.step=playback_step(hz);
 }
 void Audio::route(std::uint32_t id,std::uint32_t destination) {
     StreamLock lock(stream_);auto& value=voice(id);

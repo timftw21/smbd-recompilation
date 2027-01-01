@@ -392,7 +392,7 @@ bool SettingsUi::event(const SDL_Event& event) {
             cancel=event.key.scancode==SDL_SCANCODE_ESCAPE;
             if(!binding_controller_ && !event.key.repeat && event.key.scancode && valid_key_binding(event.key.scancode)) {code=event.key.scancode;captured=true;}
         } else if(event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
-            cancel=event.gbutton.button==SDL_GAMEPAD_BUTTON_BACK;
+            cancel=!binding_controller_ && event.gbutton.button==SDL_GAMEPAD_BUTTON_BACK;
             if(binding_controller_ && !cancel) {code=int(event.gbutton.button)+1;captured=valid_pad_binding(code);}
         } else if(event.type==SDL_EVENT_GAMEPAD_AXIS_MOTION && binding_controller_ && std::abs(int(event.gaxis.value))>18000) {
             code=pad_axis_binding(event.gaxis.axis,event.gaxis.value>0);captured=valid_pad_binding(code);
@@ -416,10 +416,15 @@ bool SettingsUi::event(const SDL_Event& event) {
         if(!visible) binding_action_=-1;
         return true;
     }
-    if(event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN && event.gbutton.button==SDL_GAMEPAD_BUTTON_BACK) {
-        if(playing_) visible=!visible;
-        if(!visible) binding_action_=-1;
-        return true;
+    if(playing_ && event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+        // Back alone belongs to the game. Require both buttons on one pad.
+        if(visible && event.gbutton.button==SDL_GAMEPAD_BUTTON_BACK) {
+            visible=false;binding_action_=-1;return true;
+        }
+        if(!visible && event.gbutton.button==SDL_GAMEPAD_BUTTON_START) {
+            auto* pad=SDL_GetGamepadFromID(event.gbutton.which);
+            if(pad && SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_BACK)) {visible=true;return true;}
+        }
     }
     return false;
 }

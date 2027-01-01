@@ -32,6 +32,10 @@ struct PayloadEntry {std::filesystem::path path;std::uint64_t size;std::string d
 // prepared executable and copied disc image may name data/ (with data=true).
 std::filesystem::path install_relative_path(std::string_view value,bool data=false);
 std::vector<PayloadEntry> payload_manifest(std::string_view text);
+// A pathname alone is not proof that a local image is still our copy.
+bool installed_entry(const std::filesystem::path& root,std::string& line);
+void write_install_manifest(const std::filesystem::path& path,const std::set<std::filesystem::path>& files);
+bool prepare_disc_copy(const std::filesystem::path& root,const std::filesystem::path& source,bool owned);
 void finish_install_manifest(const std::filesystem::path& root,const std::filesystem::path& staging,
                              const std::set<std::filesystem::path>& previous,const std::set<std::filesystem::path>& installed);
 }

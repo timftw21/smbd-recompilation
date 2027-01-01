@@ -134,7 +134,7 @@ On Steam Deck, run the same command in Desktop Mode. SteamOS uses a user-install
 
 ## Game settings
 
-Press **F1** or **Esc**, or the gamepad **Back** button, to open settings. Preferences save automatically.
+Press **F1** or **Esc** to open settings. On a controller, hold **Back** and press **Start** to open settings. Press **Back** to close them. Preferences save automatically.
 
 Use the bottom row to close settings, restart the running game, restore defaults, or **Exit game**.
 
@@ -173,7 +173,7 @@ Change game bindings in **Controls**. Movement keys apply full tilt. Short taps 
 
 Game saves and the local storage identity are in `data/user` inside your installation or source folder. **Back up that entire folder, including `storage.key`.** Preferences and control bindings are in `data/local/settings.cfg`.
 
-For installed builds, close the game and run the newer installer using the same installation folder. Updates preserve saves and preferences. Uninstall through Windows **Installed apps**, or on Linux through the **Uninstall** action of the game's application-menu entry (right-click it). Saved games, preferences, and your original source image are kept. An image copied into the installation folder is removed during uninstall.
+For installed builds, close the game and run the newer installer using the same installation folder. Updates preserve saves and preferences. Uninstall through Windows **Installed apps**, or on Linux through the **Uninstall** action of the game's application-menu entry (right-click it). Saved games, preferences, and your original source image are kept. Uninstall removes a copied image only if Setup can still identify it as the copy it installed. Replaced images, copies from older installers with no file identity, and copies left after switching to an external image are kept.
 
 For source builds, close the game, update the source, preserve your `data` and `build` folders, and rebuild. Launch `Play.cmd` on Windows or `bash Play.sh` on Linux and Steam Deck. When moving the project or disc image, update the paths in Game Files.
 

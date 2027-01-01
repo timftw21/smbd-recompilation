@@ -48,6 +48,7 @@ public:
     void capture(bool captured) {if(capture_all_!=captured) {capture_all_=captured;updated_=0;}}
     void bindings(const ControlBindings& value) {if(bindings_!=value) {bindings_=value;updated_=0;}}
     std::uint32_t connected() const;
+    std::uint32_t take_changes() {const auto changes=changes_;changes_=0;return changes;}
     const GamepadState& state(unsigned port) const;
     bool has_rumble(unsigned port) const;
     std::uint32_t rumble(unsigned port,std::uint16_t low,std::uint16_t high);
@@ -64,7 +65,7 @@ private:
     struct Held {std::uint32_t buttons=0,analog=0;};
     std::array<Held,4> held_{};
     std::uint64_t updated_=0;
-    std::uint32_t device_id_=0;
+    std::uint32_t changes_=0,device_id_=0;
     ControlBindings bindings_=default_bindings();
 };
 // An SDL gamepad driven by the offline checks.

@@ -81,7 +81,7 @@ Input::~Input() {
 }
 void Input::refresh() {
     for(unsigned port=0;port<devices_.size();++port) if(auto& device=devices_[port];device && !SDL_GamepadConnected(device)) {
-        SDL_CloseGamepad(device);device=nullptr;rumble_[port]={};
+        SDL_CloseGamepad(device);device=nullptr;rumble_[port]={};changes_|=1U<<port;
     }
     int count=0;auto* ids=SDL_GetGamepads(&count);
     if(!ids) throw std::runtime_error(SDL_GetError());
@@ -92,6 +92,7 @@ void Input::refresh() {
         if(slot==devices_.end()) break;
         // A device can disconnect or refuse to start while it opens. Play on without it.
         *slot=SDL_OpenGamepad(ids[i]);
+        if(*slot) changes_|=1U<<(slot-devices_.begin());
         if(!*slot) SDL_LogWarn(SDL_LOG_CATEGORY_INPUT,"Cannot open controller: %s",SDL_GetError());
     }
     SDL_free(ids);
@@ -128,16 +129,17 @@ void Input::update() {
             apply_keyboard(next,bindings_,{keys,static_cast<std::size_t>(key_count)});
         }
         // A control still held when settings close must be released before the
-        // game sees it. 30 is the Xbox analog-button press threshold.
+        // game sees it. 2BEE1 tests triggers above 225, actions above 30.
+        const auto pressed=[&](unsigned channel) {return next.analog[channel]>(channel<6?30:225);};
         auto& held=held_[port];
         if(capture_all_) {
             held={next.buttons,0};
-            for(unsigned i=0;i<8;++i) if(next.analog[i]>30) held.analog|=1U<<i;
+            for(unsigned i=0;i<8;++i) if(pressed(i)) held.analog|=1U<<i;
             next={};next.packet=states_[port].packet;
         } else {
             held.buttons&=next.buttons;next.buttons&=~held.buttons;
             for(unsigned i=0;i<8;++i) if(held.analog&(1U<<i)) {
-                if(next.analog[i]>30) next.analog[i]=0;
+                if(pressed(i)) next.analog[i]=0;
                 else held.analog&=~(1U<<i);
             }
         }

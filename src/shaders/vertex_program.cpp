@@ -51,8 +51,8 @@ std::string mac_operation(unsigned opcode) {
     case 6:return "(dot(nv_mul4(a,b).xyz,float3(1,1,1))+b.w).xxxx";
     case 7:return "dot(nv_mul4(a,b),float4(1,1,1,1)).xxxx";
     case 8:return "float4(1,nv_mul(a.y,b.y),a.z,b.w)";
-    case 9:return "float4(a.x<b.x?a.x:b.x,a.y<b.y?a.y:b.y,a.z<b.z?a.z:b.z,a.w<b.w?a.w:b.w)";
-    case 10:return "float4(a.x>b.x?a.x:b.x,a.y>b.y?a.y:b.y,a.z>b.z?a.z:b.z,a.w>b.w?a.w:b.w)";
+    case 9:return "nv_slt4(a,b) ? a : b";
+    case 10:return "nv_slt4(b,a) ? a : b";
     case 11:return "nv_slt4(a,b)";
     case 12:return "1-nv_slt4(a,b)";
     case 13:return "floor(a.x+0.001).xxxx";

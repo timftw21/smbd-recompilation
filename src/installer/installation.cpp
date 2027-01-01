@@ -3,6 +3,8 @@
 #include "target.h"
 #ifdef _WIN32
 #include <Windows.h>
+#else
+#include <sys/stat.h>
 #endif
 #include <algorithm>
 #include <array>
@@ -79,9 +81,62 @@ bool install_staging(const std::filesystem::path& path,std::string_view prefix) 
     std::string text;
     return std::getline(input,text) && text==install_marker;
 }
+namespace {
+constexpr auto local_image="data/local/game.iso";
+std::string image_identity(const std::filesystem::path& path) {
+    // Keep the identity of the actual staged file across its rename. Avoid
+    // opening the game media for a multi-gigabyte scan on install or removal.
+#ifdef _WIN32
+    const auto handle=CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    if(handle==INVALID_HANDLE_VALUE) return {};
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool ok=GetFileInformationByHandle(handle,&info)!=FALSE;
+    CloseHandle(handle);
+    if(!ok || info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) return {};
+    return std::format("{}-{}-{}-{}-{}-{}-{}",info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow,
+        info.nFileSizeHigh,info.nFileSizeLow,info.ftLastWriteTime.dwHighDateTime,info.ftLastWriteTime.dwLowDateTime);
+#else
+    struct stat info{};
+    if(lstat(path.c_str(),&info) || !S_ISREG(info.st_mode)) return {};
+#ifdef __APPLE__
+    const auto time=info.st_mtimespec;
+#else
+    const auto time=info.st_mtim;
+#endif
+    return std::format("{}-{}-{}-{}-{}",info.st_dev,info.st_ino,info.st_size,time.tv_sec,time.tv_nsec);
+#endif
+}
+}
+bool installed_entry(const std::filesystem::path& root,std::string& line) {
+    const auto tab=line.find('\t');
+    if(utf8_path(line.substr(0,tab))!=local_image) return true;
+    // Older manifests list only the path. Keep unverifiable copies.
+    if(tab==line.npos || tab+1==line.size() || line.substr(tab+1)!=image_identity(root/local_image)) return false;
+    line.resize(tab);return true;
+}
+void write_install_manifest(const std::filesystem::path& path,const std::set<std::filesystem::path>& files) {
+    std::string text(install_marker);text+='\n';
+    for(const auto& file:files) {
+        text+=path_text(file);
+        if(file==local_image) {
+            const auto identity=image_identity(path.parent_path()/file);
+            if(identity.empty()) throw std::runtime_error("Cannot identify the staged game image.");
+            text+='\t';text+=identity;
+        }
+        text+='\n';
+    }
+    write_text(path,text,false);
+}
+bool prepare_disc_copy(const std::filesystem::path& root,const std::filesystem::path& source,bool owned) {
+    const auto path=root/local_image;
+    if(!std::filesystem::exists(std::filesystem::symlink_status(path)) || owned) return true;
+    if(std::filesystem::equivalent(source,path)) return false; // reference the user's existing image
+    throw std::runtime_error("Setup cannot replace your existing data/local/game.iso. Keep the selected image in its current location or choose another installation folder.");
+}
 void finish_install_manifest(const std::filesystem::path& root,const std::filesystem::path& staging,
                              const std::set<std::filesystem::path>& previous,const std::set<std::filesystem::path>& installed) {
-    for(const auto& file:previous) if(!installed.contains(file)) {
+    for(const auto& file:previous) if(file!=local_image && !installed.contains(file)) {
         std::filesystem::remove(root/file);
         for(auto parent=file.parent_path();!parent.empty();parent=parent.parent_path()) {
             std::error_code error;
@@ -148,10 +203,10 @@ std::filesystem::path installed_disc(const std::filesystem::path& root,bool& cop
     return copy && std::filesystem::is_regular_file(local,error)?local:std::filesystem::path{};
 }
 std::string verify_install_disc(const std::filesystem::path& path,const InstallProgress& progress) {
-    if(progress) progress(0,"Checking your game image");
+    if(progress) progress(0,"Checking default.xbe in your game image");
     Disc disc(path);disc.verified_executable();
-    if(progress) progress(100,"Game image verified");
-    return std::format("{{\"format\":\"smbd-install-disc-v1\",\"passed\":true,\"source_sha256\":{},\"disc_bytes\":{}}}",json(target::sha256),disc.size());
+    if(progress) progress(100,"Game executable verified");
+    return std::format("{{\"format\":\"smbd-install-disc-v1\",\"passed\":true,\"verified_file\":\"default.xbe\",\"source_sha256\":{},\"disc_bytes\":{}}}",json(target::sha256),disc.size());
 }
 std::string install_game_files(const std::filesystem::path& iso,const std::filesystem::path& directory,bool copy_disc,
                               const InstallProgress& progress,const std::atomic_bool* cancel) {
@@ -172,6 +227,7 @@ std::string install_game_files(const std::filesystem::path& iso,const std::files
     if(progress) progress(0,copy_disc?"Copying your game image":"Preparing game files");
     const bool same_image=std::filesystem::exists(image) && std::filesystem::equivalent(iso,image);
     if(copy_disc && !same_image) {
+        prepare_disc_copy(root,iso,false);
         if(std::filesystem::space(local).available<disc.size()+entry.size+16*1024*1024)
             throw std::runtime_error("There is not enough free space to copy the game image. Choose another folder or keep the image in its current location.");
         Temporary temporary(local/"game.iso.installing");

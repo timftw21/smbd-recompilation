@@ -23,7 +23,7 @@ void FloatingState::restore_environment(const void* input) {
 }
 FloatingScope::FloatingScope(FloatingState& state) : state_(state),owner_(!state.active) {
     if (!owner_) return;
-    if (state.mxcsr & ~0xFFFFU) throw std::runtime_error("Guest MXCSR has reserved bits set");
+    if (state.mxcsr & ~guest_mxcsr_mask) throw std::runtime_error("Guest MXCSR has reserved bits set");
     smbd_fp_enter(&state_,host_.data());
     state_.host_context=host_.data();
     state_.active=true;

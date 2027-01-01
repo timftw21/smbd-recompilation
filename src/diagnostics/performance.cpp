@@ -108,12 +108,12 @@ std::string summary(const Data& data) {
     const auto frame_budget=rate?1000.0/rate:0;
     unsigned spikes=0,over_budget=0,diagnostic_frames=0,gpu_complete=0,gpu_partial=0;
     for(const auto& frame:std::span(data.frames).first(h.frames)) {
+        if(frame.partial) continue;
+        if(frame.phases[unsigned(PerfPhase::capture)]) {++diagnostic_frames;continue;}
         if(frame.gpu_status==1) ++gpu_complete;
         else if(frame.gpu_status==2) ++gpu_partial;
         for(unsigned i=0;i<phases.size();++i) phases[i]+=frame.phases[i];
         for(unsigned i=0;i<counters.size();++i) counters[i]+=frame.counters[i];
-        if(frame.partial) continue;
-        if(frame.phases[unsigned(PerfPhase::capture)]) {++diagnostic_frames;continue;}
         intervals.push_back(milliseconds(frame.interval));
         over_budget+=rate && milliseconds(frame.interval)>frame_budget;
         const auto idle=frame.phases[unsigned(PerfPhase::pacing)]+frame.phases[unsigned(PerfPhase::scheduler)]+frame.phases[unsigned(PerfPhase::diagnostics)];
@@ -130,7 +130,7 @@ std::string summary(const Data& data) {
     constexpr const char* platforms[]={"windows-x64","linux-x86_64","macos-x86_64","macos-arm64"};
     out<<std::format("{{\"capture_platform\":{},\"private_memory_kind\":{},\"simulation_hz\":{},\"logic_hz\":{},\"timing_model\":{},\"display_frame_budget_ms\":{},",json(h.pad<std::size(platforms)?platforms[h.pad]:"unknown"),json(h.pad>=2?"physical_footprint":h.pad==1?"resident":"committed"),h.interpolation==2?"60":"null",h.interpolation>=2?"60":"null",json(h.interpolation==3?"native_scene_steps":h.interpolation==2?"repeated_images":"legacy"),h.refresh?std::format("{:.6f}",1000.0/h.refresh):"null");
     out<<std::format("\"format\":\"smbd-performance-summary-v1\",\"cpu\":{},\"gpu\":{},\"build\":{},\"logical_processors\":{},\"refresh_rate\":{},\"resolution_scale\":{},\"interpolation\":{},\"vsync\":{},\"duration_ms\":{:.3f},\"recorder_bytes\":{},\"source_intervals\":{},\"work_wall_time\":{},\"measured_gpu_spans\":{},\"source_frame_budget_ms\":{},\"frames_over_budget\":{},\"frames_over_20_ms\":{},\"diagnostic_frames_excluded\":{},\"gpu_complete_frames\":{},\"gpu_partial_frames\":{},\"gpu_pending_frames\":{},\"limits\":{{\"frames_dropped\":{},\"samples_dropped\":{},\"costs_dropped\":{},\"resources_dropped\":{}}},\"phases\":[",
-        json(h.cpu.data()),json(h.gpu.data()),json(h.build.data()),h.processors,h.refresh,h.scale,h.interpolation==1,bool(h.vsync),milliseconds(h.duration),h.recorder_bytes,distribution(intervals),distribution(work),distribution(gpu),rate?std::format("{:.6f}",frame_budget):"null",over_budget,spikes,diagnostic_frames,gpu_complete,gpu_partial,h.frames-gpu_complete-gpu_partial,h.frames_dropped,h.samples_dropped,h.costs_dropped,h.resources_dropped);
+        json(h.cpu.data()),json(h.gpu.data()),json(h.build.data()),h.processors,h.refresh,h.scale,h.interpolation==1,bool(h.vsync),milliseconds(h.duration),h.recorder_bytes,distribution(intervals),distribution(work),distribution(gpu),rate?std::format("{:.6f}",frame_budget):"null",over_budget,spikes,diagnostic_frames,gpu_complete,gpu_partial,intervals.size()-gpu_complete-gpu_partial,h.frames_dropped,h.samples_dropped,h.costs_dropped,h.resources_dropped);
     for(unsigned i=0;i<phases.size();++i) {if(i) out<<',';out<<std::format("{{\"name\":{},\"wall_ms\":{:.6f}}}",json(phase_names[i]),milliseconds(phases[i]));}
     out<<"],\"counters\":{";
     for(unsigned i=0;i<counters.size();++i) {if(i) out<<',';out<<json(metric_names[i])<<':'<<counters[i];}

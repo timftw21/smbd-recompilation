@@ -300,7 +300,8 @@ void frame_reset_camera(std::uint32_t camera) {
     }
     if(ranking_camera.camera==camera) ranking_camera={};
 }
-void reset_frame_history() {frame_reset_world();frame_reset_camera();clip_steps.clear();text_poses.clear();banana_transfers={};}
+void reset_motion_samples();
+void reset_frame_history() {reset_motion_samples();frame_reset_world();frame_reset_camera();clip_steps.clear();text_poses.clear();banana_transfers={};}
 
 void frame_ranking_camera_step(Cpu& cpu,Memory& memory,void (*update)(Cpu&,Memory&)) {
     if(!ranking_camera_active(memory)) {update(cpu,memory);return;}
@@ -474,6 +475,7 @@ std::uint32_t frame_camera_fov_response(FloatingState& floating,Memory& memory,s
     return std::uint32_t(frame.sample)-current;
 }
 
+bool frame_fixed_balls(Memory& memory);
 void frame_camera_update(Cpu& cpu,Memory& memory,void (*update)(Cpu&,Memory&),bool goal) {
     if(memory.load<std::uint8_t>(0x892114)&0xA) {update(cpu,memory);return;}
     const auto stack=cpu.registers[esp],camera=memory.load<std::uint32_t>(stack+4);
@@ -494,7 +496,7 @@ void frame_camera_update(Cpu& cpu,Memory& memory,void (*update)(Cpu&,Memory&),bo
     frame_step.delta=1;
     if(frame_step.logic) {update(cpu,memory);frame.rule=read_camera_pose(memory,camera);}
     frame.sample=frame.rule;
-    if(frame_step.phase==0) {
+    if(frame_step.phase==0 || (frame_step.logic && frame_fixed_balls(memory))) {
         if(!frame_step.logic) {cpu.eip=memory.load<std::uint32_t>(stack);cpu.registers[esp]=stack+4;}
         return;
     }
@@ -891,7 +893,9 @@ bool frame_upright_rotation(Cpu& cpu,Memory& memory,float interval) {
     return true;
 }
 void frame_quaternion_step(FloatingState& state,Memory& memory,std::uint32_t address,float interval,bool whole_tick) {
-    if(interval==1) return;
+    // BALL already supplies a whole tick's relative rotation during live
+    // play. Only independently sampled replay poses need normalization.
+    if(interval==1 || (whole_tick && frame_fixed_balls(memory))) return;
     HostFloatingScope floating(state);
     std::array<double,4> q{};
     for(unsigned i=0;i<4;++i) q[i]=std::bit_cast<float>(memory.load<std::uint32_t>(address+4*i));
@@ -912,6 +916,186 @@ __m128 frame_damped_increment(FloatingState& state,__m128 velocity,float retenti
     // Fractional iterate of v *= r; p += v, using the already-decayed velocity.
     const double scale=r==1?frame_step.delta:r==0?0:r*std::expm1(-std::log(r)*frame_step.delta)/(1-r);
     return _mm_mul_ss(velocity,_mm_set_ss(static_cast<float>(scale)));
+}
+// WORLD and BALL feed decisions (including contact, rebound and goal tests).
+// Only their 60 Hz state may reach the next rule step. Between ticks run
+// the game's forces and stage contact on a private ball. Object callbacks
+// and all contact decisions affecting future steps stay on the rule clock.
+namespace {
+constexpr std::uint32_t ball_base=0x738DF0,ball_stride=0x1B0,world_base=0x73E930;
+struct MotionSample {
+    struct Pose {
+        bool active=false;
+        std::array<std::byte,ball_stride> record;
+        std::array<std::byte,16> orientation;
+        std::uint32_t ape=0,ape_flags=0;
+    };
+    std::array<Pose,8> poses;
+    bool world=false;
+    std::array<std::byte,4*0x3C+12> tilt;
+};
+thread_local MotionSample motion;
+
+void sample_ball_pose(Memory& memory,std::uint32_t ball,std::uint32_t next,float phase) {
+    auto& pose=motion.poses[(ball-ball_base)/ball_stride];
+    // Late object collisions can change velocity as well as position (e.g.
+    // the tape across a goal). No part of that speculative step can commit.
+    std::memcpy(pose.record.data(),memory.access(ball,ball_stride),ball_stride);
+    // 88CA0 applies the angular response in-place. Save the ape's heading
+    // too: 8B490 feeds it back to the camera, which steers the next tick.
+    pose.ape=memory.load<std::uint32_t>(ball+0x104);
+    if(pose.ape) {
+        pose.ape_flags=memory.load<std::uint32_t>(pose.ape+0x248);
+        std::memcpy(pose.orientation.data(),memory.access(pose.ape+0x288,16),16);
+    }
+    pose.active=true;
+    const auto read=[&](std::uint32_t address) {return std::bit_cast<float>(memory.load<std::uint32_t>(address));};
+    // On a continuing contact, discard only displacement into the support
+    // plane. The original normal points into the surface. A departing ball
+    // (including the first rebound) keeps its normal velocity.
+    float normal[3],distance[3],dot=0,length=0;
+    for(unsigned i=0;i<3;++i) {
+        normal[i]=read(ball+0x11C+i*4);
+        distance[i]=read(next+4+i*4)-read(ball+4+i*4);
+        dot+=distance[i]*normal[i];length+=normal[i]*normal[i];
+    }
+    const bool contact=(memory.load<std::uint32_t>(ball+0x98)&1) && dot>0 && length>0;
+    for(unsigned i=0;i<3;++i) {
+        const auto value=contact?read(next+4+i*4)-normal[i]*(dot/length):read(next+4+i*4);
+        memory.store<std::uint32_t>(ball+4+i*4,std::bit_cast<std::uint32_t>(value));
+        memory.store<std::uint32_t>(ball+0x3C+i*16,std::bit_cast<std::uint32_t>(value));
+    }
+    // 8C37D copies the previous 3x4 transform to +D0. Continue its angular
+    // velocity for the render interval with an axis-angle rotation.
+    float rotation[3][3]{},current[3][3];
+    for(unsigned i=0;i<3;++i) for(unsigned j=0;j<3;++j) {
+        current[i][j]=read(ball+0x30+16*i+4*j);
+        for(unsigned k=0;k<3;++k) rotation[i][j]+=read(ball+0x30+16*i+4*k)*read(ball+0xD0+16*j+4*k);
+    }
+    float axis[]={rotation[2][1]-rotation[1][2],rotation[0][2]-rotation[2][0],rotation[1][0]-rotation[0][1]};
+    const float size=std::sqrt(axis[0]*axis[0]+axis[1]*axis[1]+axis[2]*axis[2]);
+    if(!(size>0)) return;
+    const float angle=phase*std::atan2(size,rotation[0][0]+rotation[1][1]+rotation[2][2]-1);
+    const float sine=std::sin(angle),cosine=std::cos(angle);
+    for(auto& v:axis) v/=size;
+    for(unsigned j=0;j<3;++j) {
+        const float projection=axis[0]*current[0][j]+axis[1]*current[1][j]+axis[2]*current[2][j];
+        for(unsigned i=0;i<3;++i) {
+            const unsigned a=(i+1)%3,b=(i+2)%3;
+            const float value=current[i][j]*cosine+(axis[a]*current[b][j]-axis[b]*current[a][j])*sine+axis[i]*projection*(1-cosine);
+            memory.store<std::uint32_t>(ball+0x30+16*i+4*j,std::bit_cast<std::uint32_t>(value));
+        }
+    }
+}
+}
+void reset_motion_samples() {motion={};}
+void frame_restore_motion(Memory& memory) {
+    // A7BBF uses the previous camera heading to rotate stick input. Put
+    // the committed heading back before WORLD, not only before CAMERA.
+    for(unsigned i=0;i<camera_frames.size();++i) {
+        auto& camera=camera_frames[i];
+        if(!camera.initialized) continue;
+        const auto address=0x73F1A0+i*0x28C;
+        const auto pose=read_camera_pose(memory,address);
+        if(pose.position==camera.sample.position && pose.angle==camera.sample.angle)
+            write_camera_pose(memory,address,camera.rule);
+    }
+    if(motion.world) {
+        std::memcpy(memory.access(world_base,motion.tilt.size()),motion.tilt.data(),motion.tilt.size());
+        motion.world=false;
+        frame_reset_world();
+    }
+    for(unsigned i=0;i<motion.poses.size();++i) {
+        auto& pose=motion.poses[i];
+        if(!pose.active) continue;
+        const auto ball=ball_base+i*ball_stride;
+        std::memcpy(memory.access(ball,ball_stride),pose.record.data(),ball_stride);
+        if(pose.ape && pose.ape==memory.load<std::uint32_t>(ball+0x104)) {
+            memory.store<std::uint32_t>(pose.ape+0x248,pose.ape_flags);
+            std::memcpy(memory.access(pose.ape+0x288,16),pose.orientation.data(),16);
+        }
+        pose.active=false;
+    }
+}
+bool frame_fixed_balls(Memory& memory) {
+    if(memory.load<std::uint8_t>(0x892114)&0xA) return false;
+    bool playing=false;
+    for(unsigned i=0;i<8;++i) {
+        const auto ball=ball_base+i*ball_stride;
+        const auto active=memory.load<std::uint8_t>(ball);
+        if(!active || active==4) continue;
+        const auto state=memory.load<std::uint8_t>(ball+3);
+        if(state==8 || state==10) return false; // RECPLAY owns the sampled poses.
+        playing|=state==5 || frame_continuous_ball(state); // 8E120 enters goal motion (6) on the next tick.
+    }
+    return playing;
+}
+float frame_world_step(Memory& memory) {
+    if(!frame_fixed_balls(memory)) return frame_step.delta;
+    frame_reset_world();
+    if(frame_step.logic) return 1;
+    motion.world=true;
+    std::memcpy(motion.tilt.data(),memory.access(world_base,motion.tilt.size()),motion.tilt.size());
+    return frame_step.phase;
+}
+void frame_sample_balls(Cpu& cpu,Memory& memory,void (*main_force)(Cpu&,Memory&),void (*force)(Cpu&,Memory&),
+                        void (*stage_contact)(Cpu&,Memory&)) {
+    const auto stack=cpu.registers[esp],scratch=stack-0x240,next=scratch+0x10;
+    HostFloatingScope host(cpu.floating);
+    frame_step.delta=frame_step.phase;
+    std::array<std::byte,48> matrix;
+    std::memcpy(matrix.data(),memory.access(0x6DD5A0,48),48);
+    for(unsigned i=0;i<8;++i) {
+        const auto ball=ball_base+i*ball_stride;
+        const auto active=memory.load<std::uint8_t>(ball),state=memory.load<std::uint8_t>(ball+3);
+        if(!active || active==4 || (state!=5 && !frame_continuous_ball(state))) continue;
+        std::memcpy(memory.access(next,ball_stride),memory.access(ball,ball_stride),ball_stride);
+        const auto flags=memory.load<std::uint32_t>(ball+0x98);
+        memory.store<std::uint32_t>(next+0x128,flags);
+        memory.store<std::uint32_t>(next+0x98,(flags&0xFFFEFFFA)|(state==5?0x540U:0U));
+        Cpu preview=cpu;
+        preview.preempt=nullptr;preview.diagnostic=nullptr;
+        preview.registers[esp]=scratch;
+        preview.registers[eax]=next;
+        memory.store<std::uint32_t>(scratch,0);
+        memory.store<std::uint32_t>(scratch+4,next);
+        // 9018F passes EAX. 8D8AE and the other rolling states pass [ESP+4].
+        {
+            FloatingScope floating(preview.floating);
+            (state==32?main_force:force)(preview,memory);
+            // 9019A and 8D8B9 pass a separate 0x60-byte hit record. Test
+            // airborne motion against the stage before exposing its position.
+            // 807D6 and 7EB5E guard additional, stateful object callbacks.
+            const float dt=frame_step.phase;
+            if(!(flags&1) && dt>0 && memory.load<std::uint32_t>(0x730130) &&
+               !memory.load<std::uint16_t>(0x730104) && !memory.load<std::uint32_t>(0x730058)) {
+                // Sweep the full velocity step, then limit the approach speed
+                // by the measured penetration. Keep fractional acceleration
+                // and defer the bounce impulse until the actual contact tick.
+                const auto read=[&](std::uint32_t p) {return std::bit_cast<float>(memory.load<std::uint32_t>(p));};
+                const auto write=[&](std::uint32_t p,float v) {memory.store<std::uint32_t>(p,std::bit_cast<std::uint32_t>(v));};
+                float position[3],sweep[3];
+                for(unsigned i=0;i<3;++i) {
+                    const float v=read(ball+0x1C+i*4),a=(read(next+0x1C+i*4)-v)/dt;
+                    position[i]=read(next+4+i*4);
+                    sweep[i]=read(ball+4+i*4)+(v+a);
+                    write(next+4+i*4,sweep[i]);
+                    write(next+0x1C+i*4,v+a);
+                }
+                preview.registers[esp]=scratch;
+                memory.store<std::uint32_t>(scratch+4,next);
+                memory.store<std::uint32_t>(scratch+8,next+ball_stride);
+                stage_contact(preview,memory);
+                for(unsigned i=0;i<3;++i) {
+                    const auto p=next+4+i*4;
+                    write(p,position[i]+dt*(read(p)-sweep[i]));
+                }
+            }
+        }
+        sample_ball_pose(memory,ball,next,frame_step.phase);
+    }
+    std::memcpy(memory.access(0x6DD5A0,48),matrix.data(),48);
+    cpu.eip=memory.load<std::uint32_t>(stack);cpu.registers[esp]=stack+4;
 }
 void frame_record_sample(FloatingState& state,Memory& memory,std::array<std::uint32_t,24>& saved,bool restore) {
     HostFloatingScope floating(state);

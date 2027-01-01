@@ -5,6 +5,15 @@
 
 namespace smbd {
 class Memory;
+// NV097 color and zeta each have their own address, format and half of the pitch register.
+using SurfaceKey=std::array<std::uint32_t,4>;
+inline bool same_color(const SurfaceKey& a,const SurfaceKey& b) {
+    return a[0]==b[0] && (a[2]&~255U)==(b[2]&~255U) && ((a[2]&15)==3)==((b[2]&15)==3) &&
+        (a[3]&0xFFFF)==(b[3]&0xFFFF);
+}
+inline bool same_depth(const SurfaceKey& a,const SurfaceKey& b) {
+    return (a[2]&0xF0) && a[1]==b[1] && (a[2]&~15U)==(b[2]&~15U) && (a[3]>>16)==(b[3]>>16);
+}
 struct GpuStats {
     std::uint64_t submissions=0,packets=0,methods=0,draws=0,vertices=0,clears=0,flips=0,fences=0,blits=0,callbacks=0;
     std::uint64_t texture_uploads=0,texture_evictions=0,target_evictions=0;
@@ -31,6 +40,7 @@ RenderState gpu_render_state(std::span<const std::uint32_t,2048>,std::uint32_t p
 // A frontend quad's input UV bounds apply only with an identity texture matrix.
 std::uint32_t frontend_atlas_stages(std::uint32_t candidates,const VertexConstants&);
 std::uint32_t prepare_gpu_program(Renderer&,std::span<const std::uint32_t,2048>,const VertexProgram&);
+void verify_memory_capture(const std::filesystem::path& capture,std::string_view source_sha256);
 std::string replay_frame(const std::filesystem::path& capture,const std::filesystem::path& output,
                          std::string_view source_sha256,std::uint32_t through=UINT32_MAX,std::uint32_t only=UINT32_MAX,bool join_arrays=false,
                          unsigned antialiasing=UINT32_MAX,unsigned anisotropy=UINT32_MAX,unsigned unlimited_render_distance=UINT32_MAX,
@@ -44,6 +54,7 @@ public:
     void submit(std::uint32_t begin,std::uint32_t end,std::uint32_t callsite=0);
     bool busy();
     bool time_pending(std::uint32_t address,std::uint32_t issued,std::uint32_t requested);
+    void wait_time(std::uint32_t address,std::uint32_t issued,std::uint32_t requested);
     void wait();
     void snapshot();
     void invalidate_memory(std::uint32_t address,std::uint32_t size);
@@ -56,7 +67,7 @@ public:
     static std::string check_texture_cache();
     static std::string check_bump_mapping();
     static std::string check_image_blit(const std::filesystem::path&,bool warp,bool debug,unsigned antialiasing=0,unsigned scale=1);
-    void capture_frame(const std::filesystem::path&,std::string_view source_sha256);
+    void capture_frame(const std::filesystem::path&,std::string_view source_sha256,std::function<void()> snapshot);
     const FrameCaptureStatus& capture_status() const;
     void cancel_capture(std::string_view reason);
     GpuStats stats() const;

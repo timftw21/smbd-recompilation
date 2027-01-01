@@ -161,8 +161,8 @@ public:
     void release_target(std::uint32_t);
     std::uint32_t create_target(std::uint32_t width,std::uint32_t height,
                                 SurfaceColor=SurfaceColor::rgba8,SurfaceDepth=SurfaceDepth::z24s8,
-                                std::uint32_t shared_color=UINT32_MAX,bool reuse_slot=true);
-    void grow_target(std::uint32_t target,std::uint32_t width,std::uint32_t height);
+                                std::uint32_t shared_color=UINT32_MAX,bool reuse_slot=true,std::uint32_t shared_depth=UINT32_MAX);
+    std::vector<std::uint32_t> grow_target(std::uint32_t target,std::uint32_t width,std::uint32_t height);
     void write_region(std::uint32_t target,std::uint32_t x,std::uint32_t y,
                       std::uint32_t width,std::uint32_t height,Bytes pixels,std::uint32_t pitch);
     void set_target(std::uint32_t target=0);
@@ -181,7 +181,8 @@ public:
     void enhancements(unsigned antialiasing,unsigned anisotropy,bool unlimited_render_distance=false,bool upscaled_movies=false,bool upscaled_hud=false);
     // The original immediate frontend samples this texture as HUD/menu artwork.
     // A nonzero content hash lets a reloaded copy reuse a released enlargement.
-    void interface_texture(std::uint32_t id,std::uint64_t content=0);
+    void interface_texture(std::uint32_t id,std::uint64_t content=0,bool enlarge=true);
+    bool interface_ready(std::uint32_t id) const;
     void finish_interface_upscales(); // Diagnostics: complete queued HUD enlargement now.
     // Keeps finished HUD enlargements in this directory (bounded, by image
     // content) for reuse in later sessions; an empty path disables it.

@@ -52,7 +52,7 @@ public:
     bool restores = false;
     bool returns = false;
     bool floating = false;
-    bool force_scratch = false;
+    bool force_scratch = false, replaces_wait = false;
     bool tennis_replay_fade = false;
     std::set<std::uint32_t> loop_headers;
     std::map<std::string,std::string> native_helpers;
@@ -344,6 +344,7 @@ public:
     }
     void instruction(const Instruction& instruction,std::string_view prologue={},bool ordered_sse=false,
                      std::uint32_t following=0) {
+        replaces_wait=false;
         const auto& ins = instruction.decoded;
         const auto& operands = instruction.operands;
         const auto next = instruction.address + ins.length;
@@ -600,7 +601,7 @@ public:
             body << "    if(!smbd::frame_step.logic) goto " << label(0x58738) << ";\n";
         }
         constexpr std::pair<std::uint32_t,std::string_view> tick_counters[]={{0x58767,"6601153E374B00"},{0x1E1394,"FF05D0926C00"},{0x15110,"41"},{0x1511B,"FF05D0926C00"},
-            {0x81243,"FF0580FF7200"},{0x8D8DD,"40"},{0x8D98D,"40"},{0x8D522,"40"},{0x8CCC7,"40"},{0x901BE,"40"},{0x8C71F,"48"},{0xBAEA4,"41"},{0xB3C32,"40"},{0x13791D,"48"},
+            {0x8115F,"A380FF7200"},{0x8116F,"A380FF7200"},{0x81243,"FF0580FF7200"},{0x8D8DD,"40"},{0x8D98D,"40"},{0x8D522,"40"},{0x8CCC7,"40"},{0x901BE,"40"},{0x8C71F,"48"},{0xBAEA4,"41"},{0xB3C32,"40"},{0x13791D,"48"},
             {0x7F569,"41"},{0x7F56C,"49"},{0x7F56F,"83C102"},{0x7F574,"83E902"},{0x76ECB,"49"},{0x2B8E16,"FF05BC288B00"},
             {0x2B77D9,"40"},{0x897A2,"41"},{0x897D8,"C7827C02000000000000"},{0xA80E2,"48"},{0x6BC95,"40"}};
         for(const auto& [site,bytes]:tick_counters) if(instruction.address==site) {
@@ -952,6 +953,7 @@ public:
             vector_write(operands[0],value);body << "}\n";return;
         }
         if(instruction.address==0x2A647) {
+            replaces_wait=true;
             if(hex_bytes(Bytes(instruction.bytes).first(ins.length))!="E834BD0000")
                 throw std::runtime_error("Original frame wait call signature differs");
             calls=restores=true;
@@ -959,6 +961,7 @@ public:
             body << "    commit(); cpu.eip=0x0002A647U; native_frame_wait(cpu,memory); restore();\n";
         }
         if(instruction.address==0x2A65B) {
+            replaces_wait=true;
             if(hex_bytes(Bytes(instruction.bytes).first(ins.length))!="72EA" || instruction.target()!=0x2A647)
                 throw std::runtime_error("Original frame wait branch signature differs");
             // The independent producer clock replaces this display-counter
@@ -967,6 +970,7 @@ public:
             return;
         }
         if(instruction.address==0xE59A2) {
+            replaces_wait=true;
             if(ins.mnemonic!=ZYDIS_MNEMONIC_JMP || ins.length!=5 || instruction.target()!=0x31D960U)
                 throw std::runtime_error("Original movie frame synchronization differs");
             // The shared frame deadline replaces this second synchronization
@@ -1093,9 +1097,10 @@ public:
             write(operands[0],"_mm_getcsr()");
             break;
         case ZYDIS_MNEMONIC_LDMXCSR:
-            floating=true;
+            calls=floating=true;
             body << "    const auto control=" << read(operands[0]) << ";\n"
-                << "    if(control&~0xFFFFU) throw std::runtime_error(\"Guest MXCSR has reserved bits set\");\n"
+                << "    if(control&~smbd::guest_mxcsr_mask) { commit(); cpu.eip=" << constant(instruction.address)
+                << "; throw smbd::GuestTrap(13,cpu.eip,cpu.eip); }\n"
                 << "    cpu.floating.mxcsr=control;\n"
                 << "    _mm_setcsr(control);\n";
             break;
@@ -1168,8 +1173,11 @@ public:
             floating=true;
             const bool scalar=ins.mnemonic==ZYDIS_MNEMONIC_MOVSS;
             if (ins.mnemonic==ZYDIS_MNEMONIC_MOVAPS && checked_ranges.empty()) for(unsigned i=0;i<2;++i)
-                if(operands[i].type==ZYDIS_OPERAND_TYPE_MEMORY)
-                    body << "    if(" << address(operands[i]) << "&15U) throw std::runtime_error(\"Unaligned guest MOVAPS\");\n";
+                if(operands[i].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                    calls=true;
+                    body << "    if(" << address(operands[i]) << "&15U) { commit(); cpu.eip=" << constant(instruction.address)
+                         << "; throw smbd::GuestTrap(13,cpu.eip,cpu.eip); }\n";
+                }
             auto value=vector(operands[1],scalar);
             if(instruction.address==0x98B62 || instruction.address==0x98B71) {
                 if(hex_bytes(Bytes(instruction.bytes).first(ins.length))!=(instruction.address==0x98B62?"F30F104564":"F30F10454C"))
@@ -2047,7 +2055,7 @@ LoweredFunction lower(const Function& function) {
             const auto following=std::next(at);
             emitter.instruction(instruction,prologue,ordered_sse,following==function.instructions.end()?0:following->first);
             const auto code=emitter.body.view().substr(begin);
-            if(code.contains("frame_") || code.contains("native_stage_") || code.contains("native_menu_layout"))
+            if(emitter.replaces_wait || code.contains("frame_") || code.contains("native_stage_") || code.contains("native_menu_layout"))
                 result.timing_sites.emplace_back(pc,code);
         }
         catch (const std::exception& error) {
@@ -2067,6 +2075,12 @@ LoweredFunction lower(const Function& function) {
     if(function.entry==0x12F30 || function.entry==0x13180) out << "bool native_goal_query(Cpu&,Memory&,std::uint32_t);\n";
     if(function.entry==0x13C80) out << "void native_sample_goals(Cpu&,Memory&);\n";
     if(function.entry==0xA8000) out << "void frame_reset_world();\n";
+    if(function.entry==0xA8060) out << "float frame_world_step(Memory&);\n";
+    if(function.entry==0x88CA0 || function.entry==0x89070 || function.entry==0x7F2F0) out << "bool frame_fixed_balls(Memory&);\n";
+    if(function.entry==0x8C330) out <<
+        "void guest_0008FE80(Cpu&,Memory&);\nvoid guest_0008A2C0(Cpu&,Memory&);\nvoid guest_0008D530(Cpu&,Memory&);\n"
+        "bool frame_fixed_balls(Memory&);\n"
+        "void frame_sample_balls(Cpu&,Memory&,void (*)(Cpu&,Memory&),void (*)(Cpu&,Memory&),void (*)(Cpu&,Memory&));\n";
     if(function.entry==0xA7820) out << "void frame_reset_world(std::uint32_t);\n";
     if(function.entry==0xB7350) out << "void frame_reset_camera();\n";
     if(function.entry==0xADFC0) out << "void frame_reset_camera(std::uint32_t);\n";
@@ -2074,6 +2088,7 @@ LoweredFunction lower(const Function& function) {
     if(function.entry==0x27C220) {
         if(hex_bytes(Bytes(function.instructions.at(function.entry).bytes).first(5))!="A014218900")
             throw std::runtime_error("Original replay recorder entry differs");
+        out << "bool frame_fixed_balls(Memory&);\n";
         out << "void frame_record_sample(FloatingState&,Memory&,std::array<std::uint32_t,24>&,bool);\n";
     }
     const bool pose_sampler=function.entry==0x98B50;
@@ -2104,6 +2119,32 @@ LoweredFunction lower(const Function& function) {
                "    const auto rolling_request=(memory.load<std::uint32_t>(cpu.registers[smbd::esp]+8)&0xFFU)|\n"
                "        (memory.load<std::uint32_t>(cpu.registers[smbd::esp]+12)&0xFFU)<<8;\n"
                "    const auto rolling_mode=rolling_sound_mode(cpu,rolling_player);\n";
+    if(function.entry==0x88CA0 || function.entry==0x89070) {
+        if(hex_bytes(Bytes(function.instructions.at(function.entry).bytes).first(6))!=
+           (function.entry==0x88CA0?"83EC440F57C0":"83EC348B4424"))
+            throw std::runtime_error("Original ape heading entry differs");
+        // 8B490 reads the ape's orientation for steering on the following tick.
+        out << "    struct FrameApeStep { FrameStep saved=frame_step; ~FrameApeStep() { frame_step=saved; } } frame_ape_step;\n"
+               "    if(frame_fixed_balls(memory)) { frame_step.delta=frame_step.logic?1:frame_step.phase;frame_step.previous_phase=0; }\n";
+    }
+    if(function.entry==0x7F2F0) {
+        if(hex_bytes(Bytes(function.instructions.at(function.entry).bytes).first(5))!="E99BFCFFFF")
+            throw std::runtime_error("Original OBJ_COLLISION dispatcher differs");
+        // 7EF90 runs object callbacks before 7F2B6 copies their position and
+        // impulse back into BALL. A preview must not move the other object.
+        out << "    if(!frame_step.logic && frame_fixed_balls(memory)) { cpu.eip=memory.load<std::uint32_t>(cpu.registers[esp]);cpu.registers[esp]+=4;return; }\n";
+    }
+    if(function.entry==0xA8060 || function.entry==0x8C330) {
+        const bool world=function.entry==0xA8060;
+        if(hex_bytes(Bytes(function.instructions.at(function.entry).bytes).first(8))!=
+           (world?"83EC0C53558B2D84":"A01421890083EC5C"))
+            throw std::runtime_error("Original WORLD/BALL entry differs");
+        out << "    struct FrameDeltaRestore { float previous=smbd::frame_step.delta; ~FrameDeltaRestore() { smbd::frame_step.delta=previous; } } frame_delta_restore;\n";
+        if(world) out << "    smbd::frame_step.delta=frame_world_step(memory);\n";
+        else out << "    if(frame_fixed_balls(memory)) {\n"
+                    "        if(!smbd::frame_step.logic) { frame_sample_balls(cpu,memory,guest_0008FE80,guest_0008A2C0,guest_0008D530); return; }\n"
+                    "        smbd::frame_step.delta=1;\n    }\n";
+    }
     if(function.entry==0xB7350) {
         if(hex_bytes(Bytes(function.instructions.at(function.entry).bytes).first(8))!="F30F1005347C3400")
             throw std::runtime_error("Original camera array initializer differs");
@@ -2156,7 +2197,7 @@ LoweredFunction lower(const Function& function) {
         if(function.entry==0x27C220)
             out << "    struct RecordingSample { FloatingState& state; Memory& memory; std::array<std::uint32_t,24> saved{}; bool active;\n"
                    "        ~RecordingSample() { if(active) frame_record_sample(state,memory,saved,true); }\n"
-                   "    } recording{cpu.floating,memory,{},smbd::frame_step.phase>0 && !(memory.load<std::uint8_t>(0x892114U)&0xA)};\n"
+                   "    } recording{cpu.floating,memory,{},smbd::frame_step.phase>0 && !frame_fixed_balls(memory) && !(memory.load<std::uint8_t>(0x892114U)&0xA)};\n"
                    "    if(recording.active) frame_record_sample(cpu.floating,memory,recording.saved,false);\n";
         out << "    struct FrameDeltaRestore { float previous; ~FrameDeltaRestore() { smbd::frame_step.delta=previous; } } frame_delta_restore{smbd::frame_step.delta};\n"
                "    smbd::frame_step.delta=1;\n";

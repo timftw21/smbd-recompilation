@@ -22,6 +22,7 @@
 #include "kernel/xbox.h"
 #include "video/render.h"
 #include "video/gpu.h"
+#include "target.h"
 #include "input/input.h"
 #include "audio/audio.h"
 #include "audio/rolling.h"
@@ -281,7 +282,9 @@ int tool_main(int argc, char** argv) {
             const auto names=smbd::load_stage_names(paths[2]);
             output="{\"format\":\"smbd-presence-v1\",\"captures\":[";
             for(int i=3;i<argc;++i) {
+                smbd::verify_memory_capture(paths[i],smbd::target::sha256);
                 smbd::File memory(paths[i]/"guest-memory.bin");
+                if(memory.size()!=64*1024*1024) throw std::runtime_error("Unexpected guest memory size");
                 const auto activity=smbd::read_game_activity(memory);
                 const auto text=smbd::describe_activity(activity,names);
                 output+=std::format("{}{{\"capture\":{},\"main_mode\":{},\"sub_mode\":{},\"game_type\":{},\"difficulty\":{},\"course_flags\":\"0x{:08X}\",\"floor\":{},\"world\":{},\"stage\":{},\"scene\":{},\"stage_id\":{},\"details\":{},\"state\":{}}}",

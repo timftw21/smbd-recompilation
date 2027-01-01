@@ -113,6 +113,18 @@ std::vector<std::byte> payload(const std::filesystem::path& root,Json name,std::
     return input.read(0,expected);
 }
 }
+void verify_memory_capture(const std::filesystem::path& capture,std::string_view sha) {
+    const auto check=[&](const char* name,std::string_view format,std::size_t limit) {
+        File manifest(capture/name);
+        if(manifest.size()>limit) throw std::runtime_error("Capture metadata exceeds its size limit");
+        const auto bytes=manifest.read(0,static_cast<std::size_t>(manifest.size()));
+        const Json info{std::string_view(reinterpret_cast<const char*>(bytes.data()),bytes.size())};
+        if(info.at("format").string()!=format || info.at("source_sha256").string()!=sha)
+            throw std::runtime_error(std::string(name)+" belongs to another executable or format");
+    };
+    check("capture.json","smbd-frame-capture-v1",16384);
+    if(std::filesystem::exists(capture/"game-state.json")) check("game-state.json","smbd-game-state-v1",1024*1024);
+}
 std::string replay_frame(const std::filesystem::path& capture,const std::filesystem::path& output,
                          std::string_view sha,std::uint32_t through,std::uint32_t only,bool join_arrays,unsigned antialiasing,unsigned anisotropy,unsigned unlimited_render_distance,
                          unsigned upscaled_movies,unsigned upscaled_hud,unsigned sample_bounds,unsigned tolerance) {
@@ -141,7 +153,7 @@ std::string replay_frame(const std::filesystem::path& capture,const std::filesys
         if(size>128*1024*1024-payload_bytes) throw std::runtime_error("Replay resources exceed the capture's 128 MiB limit");
         payload_bytes+=size;return payload(capture,name,size);
     };
-    bool verified=false,complete=false,ended=false,manifest_complete=true;
+    bool verified=false,complete=false,ended=false,manifest_complete=true,captured_hud=false;
     std::uint32_t trace_draws=0;
     std::optional<std::uint32_t> presented,manifest_draws;
     if(std::filesystem::exists(capture/"capture.json")) {
@@ -163,6 +175,7 @@ std::string replay_frame(const std::filesystem::path& capture,const std::filesys
                 throw std::runtime_error("Frame capture does not match the verified executable");
             const auto aa=record.at("antialiasing",true),af=record.at("anisotropy",true);
             const auto distance=record.at("unlimited_render_distance",true),movies=record.at("upscaled_movies",true),hud=record.at("upscaled_hud",true);
+            captured_hud=hud.text=="true";
             const auto setting=[&](unsigned requested,unsigned recorded) {
                 if(requested==UINT32_MAX) return recorded;
                 if(requested!=recorded) original_settings=false;
@@ -170,7 +183,7 @@ std::string replay_frame(const std::filesystem::path& capture,const std::filesys
             };
             renderer.enhancements(setting(antialiasing,aa.text.empty()?0:aa.number()),setting(anisotropy,af.text.empty()?0:af.number()),
                 setting(unlimited_render_distance,distance.text=="true")!=0,setting(upscaled_movies,movies.text=="true")!=0,
-                setting(upscaled_hud,hud.text=="true")!=0);
+                setting(upscaled_hud,captured_hud)!=0);
             verified=true;
         } else if(type=="draw") {
             if(trace_draws>=2048 || record.at("draw").number()!=trace_draws)
@@ -187,12 +200,14 @@ std::string replay_frame(const std::filesystem::path& capture,const std::filesys
             if(surfaces.size()==64) throw std::runtime_error("Capture exceeds the surface bound");
             Surface s{{record.at("color").hex(),record.at("depth").hex(),record.at("format").hex(),record.at("pitch").hex()},
                 record.at("width").number(),record.at("height").number(),0};
-            std::uint32_t shared=UINT32_MAX;
-            for(const auto& [id,other]:surfaces) if(!retired.contains(id) && s.key[0]==other.key[0] && (s.key[2]&~255U)==(other.key[2]&~255U) &&
-                ((s.key[2]&15)==3)==((other.key[2]&15)==3) && (s.key[3]&65535)==(other.key[3]&65535) && s.width==other.width && s.height==other.height) shared=other.native;
+            std::uint32_t shared=UINT32_MAX,shared_depth=UINT32_MAX;
+            for(const auto& [id,other]:surfaces) if(!retired.contains(id) && s.width==other.width && s.height==other.height) {
+                if(same_color(s.key,other.key)) shared=other.native;
+                if(same_depth(s.key,other.key)) shared_depth=other.native;
+            }
             const auto zeta=(s.key[2]>>4)&15;
             s.native=renderer.create_target(s.width,s.height,(s.key[2]&15)==3?SurfaceColor::rgb565:SurfaceColor::rgba8,
-                zeta==0?SurfaceDepth::none:zeta==1?SurfaceDepth::z16:SurfaceDepth::z24s8,shared);
+                zeta==0?SurfaceDepth::none:zeta==1?SurfaceDepth::z16:SurfaceDepth::z24s8,shared,true,shared_depth);
             const auto id=record.at("resource").number();
             if(!resources.emplace(id,s.native).second) throw std::runtime_error("Duplicate captured surface");
             surfaces.emplace(id,s);
@@ -241,8 +256,14 @@ std::string replay_frame(const std::filesystem::path& capture,const std::filesys
     records(capture/"draws.jsonl",[&](Json record) {
         const auto type=record.at("type").string();
         if(type=="clear" || type=="blit" || type=="surface_write" || type=="release" || type=="interface") emit();
-        // HUD marks complete synchronously here; live play enlarges between frames.
-        const auto mark_hud=[&](std::uint32_t id) {renderer.interface_texture(id);renderer.finish_interface_upscales();++interface_textures;};
+        const auto mark_hud=[&](std::uint32_t id) {
+            // Preserve pending artwork for this frame. Explicitly enabling the
+            // enhancement on a capture made without it still previews the result.
+            const bool enlarge=!captured_hud || record.at("interface_ready",true).text!="false";
+            renderer.interface_texture(id,0,enlarge);
+            if(enlarge) renderer.finish_interface_upscales();
+            ++interface_textures;
+        };
         if(type=="texture") {
             auto bytes=read_payload(record.at("guest_data"),record.at("size").number());
             const bool movie=captured_movie(record);movies+=movie;

@@ -6,6 +6,8 @@
 #include <immintrin.h>
 
 namespace smbd {
+// Pentium III has flush-to-zero but no denormals-are-zero mode (bit 6).
+inline constexpr std::uint32_t guest_mxcsr_mask=0xFFBF;
 struct FloatingState {
     std::array<std::byte,108> image = [] {
         std::array<std::byte,108> value{};

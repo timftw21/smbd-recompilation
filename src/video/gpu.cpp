@@ -312,7 +312,7 @@ struct Gpu::Impl {
         // The first texture record includes its HUD flag. A separate update
         // only makes sense once the replay has seen that texture.
         if(capture_active && capture_textures.contains(texture.identifier))
-            capture_try([&] {capture_record(std::format("{{\"type\":\"interface\",\"resource\":{}}}",texture.identifier));});
+            capture_try([&] {capture_record(std::format("{{\"type\":\"interface\",\"resource\":{},\"interface_ready\":{}}}",texture.identifier,renderer.interface_ready(texture.identifier)));});
     }
     struct TextureBinding {TextureKey key;Float4 scale;std::uint32_t id;};
     std::array<TextureBinding,4> texture_bindings{};
@@ -323,6 +323,8 @@ struct Gpu::Impl {
     FrameCaptureStatus capture;
     bool capture_active=false;
     std::string capture_source;
+    std::uint64_t capture_request=0;
+    std::function<void()> capture_snapshot;
     std::ofstream capture_trace;
     std::set<std::uint32_t> capture_textures;
     std::uint64_t capture_bytes=0,capture_text_bytes=0,capture_image_bytes=0,capture_first_frame=0;
@@ -333,13 +335,13 @@ struct Gpu::Impl {
     static constexpr std::uint64_t binary_limit=128*1024*1024,text_limit=48*1024*1024,image_limit=160*1024*1024;
     void capture_manifest() {
         write_text(capture.directory/"capture.json",std::format(
-            "{{\"format\":\"smbd-frame-capture-v1\",\"source_sha256\":{},\"pending\":{},\"complete\":{},\"truncated\":{},\"error\":{},\"first_frame\":{},\"last_frame\":{},\"draws\":{},\"binary_bytes\":{},\"trace_bytes\":{},\"image_rgba_bytes\":{},\"texture_uploads_total\":{},\"texture_evictions_total\":{},\"target_evictions_total\":{},\"texture_cache_entries\":{}}}\n",
-            json(capture_source),capture.pending,capture.complete,capture.truncated,json(capture.error),capture_first_frame,
+            "{{\"format\":\"smbd-frame-capture-v1\",\"source_sha256\":{},\"pending\":{},\"complete\":{},\"truncated\":{},\"error\":{},\"requested_frame\":{},\"first_frame\":{},\"last_frame\":{},\"draws\":{},\"binary_bytes\":{},\"trace_bytes\":{},\"image_rgba_bytes\":{},\"texture_uploads_total\":{},\"texture_evictions_total\":{},\"target_evictions_total\":{},\"texture_cache_entries\":{}}}\n",
+            json(capture_source),capture.pending,capture.complete,capture.truncated,json(capture.error),capture_request,capture_first_frame,
             statistics.flips,capture_draws,capture_bytes,capture_text_bytes,capture_image_bytes,
             statistics.texture_uploads,statistics.texture_evictions,statistics.target_evictions,textures.size()),true);
     }
     void capture_abort(std::string_view reason) {
-        capture.pending=false;capture.complete=false;capture.error=reason;capture_active=false;
+        capture.pending=false;capture.complete=false;capture.error=reason;capture_active=false;capture_snapshot={};
         try {if(capture_trace.is_open()) capture_trace.close();} catch(...) {}
         try {capture_manifest();} catch(...) {}
         diagnostic_record("{\"type\":\"frame_capture_error\",\"directory\":"+json(path_text(capture.directory))+",\"message\":"+json(reason)+'}');
@@ -415,7 +417,9 @@ struct Gpu::Impl {
                 for(const auto& [key,surface]:targets) capture_surface(surface.identifier,surface.width,surface.height,key);
                 capture_record(std::format("{{\"type\":\"end\",\"frame\":{},\"presented_target\":{},\"draws\":{},\"binary_bytes\":{},\"truncated\":{}}}",
                     statistics.flips,presented_target,capture_draws,capture_bytes,capture.truncated),true);
-                capture_trace.close();capture_active=false;capture.pending=false;capture.complete=true;capture_manifest();
+                capture_trace.close();
+            capture_snapshot();capture_snapshot={};
+            capture_active=false;capture.pending=false;capture.complete=true;capture_manifest();
                 diagnostic_record("{\"type\":\"frame_capture_saved\",\"directory\":"+json(path_text(capture.directory))+",\"truncated\":"+(capture.truncated?"true":"false")+'}');
             } else {
                 capture_first_frame=statistics.flips+1;capture_active=true;
@@ -488,10 +492,6 @@ struct Gpu::Impl {
         } catch(...) {renderer.end();draw_count=0;constant_snapshots.clear();throw;}
         renderer.end();draw_count=0;constant_snapshots.clear();
     }
-    static bool same_color(const std::array<std::uint32_t,4>& a,const std::array<std::uint32_t,4>& b) {
-        return a[0]==b[0] && (a[2]&~255U)==(b[2]&~255U) && ((a[2]&15)==3)==((b[2]&15)==3) &&
-            (a[3]&0xFFFF)==(b[3]&0xFFFF);
-    }
     void write_color(const std::array<std::uint32_t,4>& key,const Surface& surface,
                      std::uint32_t x,std::uint32_t y,std::uint32_t width,std::uint32_t height) {
         if(!width || !height) return;
@@ -508,14 +508,18 @@ struct Gpu::Impl {
                 surface.identifier,x,y,width,height,pitch,size,data));
         });
     }
-    void grow_color(const std::array<std::uint32_t,4>& key,Surface& surface,std::uint32_t width,std::uint32_t height) {
+    void grow_surface(Surface& surface,std::uint32_t width,std::uint32_t height) {
         const auto old_width=surface.width,old_height=surface.height;
-        flush();renderer.grow_target(surface.identifier,width,height);
+        if(width==old_width && height==old_height) return;
+        flush();
+        const auto resized=renderer.grow_target(surface.identifier,width,height);
         texture_bindings={};
-        for(auto& [other,image]:targets) if(same_color(key,other)) {image.width=width;image.height=height;}
-        if(((key[2]>>8)&15)==1) {
-            write_color(key,surface,old_width,0,width-old_width,old_height);
-            write_color(key,surface,0,old_height,width,height-old_height);
+        std::set<std::uint32_t> written;
+        for(auto& [key,image]:targets) if(std::ranges::find(resized,image.identifier)!=resized.end()) {
+            image.width=width;image.height=height;
+            if(((key[2]>>8)&15)!=1 || !written.insert(key[0]).second) continue;
+            write_color(key,image,old_width,0,width-old_width,old_height);
+            write_color(key,image,0,old_height,width,height-old_height);
         }
     }
     void select_target() {
@@ -538,16 +542,21 @@ struct Gpu::Impl {
             std::uint32_t shared=UINT32_MAX;
             for(auto& [other,image]:targets) if(same_color(key,other)) {
                 width=std::max(width,image.width);height=std::max(height,image.height);
-                grow_color(other,image,width,height);
+                grow_surface(image,width,height);
                 shared=image.identifier;break;
             }
+            std::uint32_t shared_depth=UINT32_MAX;
+            for(const auto& [other,image]:targets)
+                if(same_depth(key,other) && width==image.width && height==image.height) {
+                    shared_depth=image.identifier;break;
+                }
             flush();found=targets.emplace(key,Surface{renderer.create_target(width,height,color==3?SurfaceColor::rgb565:SurfaceColor::rgba8,
-                zeta==1?SurfaceDepth::z16:SurfaceDepth::z24s8,shared,!capture.pending),width,height}).first;
+                zeta==1?SurfaceDepth::z16:SurfaceDepth::z24s8,shared,!capture.pending,shared_depth),width,height}).first;
             texture_bindings={};
         } else if(width>found->second.width || height>found->second.height) {
             flush();auto& surface=found->second;
             const auto w=std::max(width,surface.width),h=std::max(height,surface.height);
-            grow_color(key,surface,w,h);
+            grow_surface(surface,w,h);
         }
         last_target=found;
         if(target!=found->second.identifier) {flush();target=found->second.identifier;renderer.set_target(target);}
@@ -583,7 +592,7 @@ struct Gpu::Impl {
             if(surface_key[0]==address && matching_color &&
                 ((surface.width==width && surface.height==height) || (linear && surface.width<=width && surface.height<=height)) &&
                 ((surface_type==1)==linear) && (!linear || (surface_key[3]&0xFFFF)==pitch)) {
-                if(surface.width!=width || surface.height!=height) grow_color(surface_key,surface,width,height);
+                if(surface.width!=width || surface.height!=height) grow_surface(surface,width,height);
                 return remember(surface.identifier);
             }
         }
@@ -612,8 +621,8 @@ struct Gpu::Impl {
             capture_textures.insert(id);
             const auto data=capture_data(std::format("texture-{}.bin",id),
                 Bytes(static_cast<const std::byte*>(memory.access(address,static_cast<std::size_t>(size))),static_cast<std::size_t>(size)));
-            capture_record(std::format("{{\"type\":\"texture\",\"resource\":{},\"address\":{},\"width\":{},\"height\":{},\"depth\":{},\"format\":{},\"mips\":{},\"pitch\":{},\"cubemap\":{},\"size\":{},\"movie\":{},\"interface\":{},\"guest_data\":{}}}",
-                id,json(hex32(address)),width,height,depth,code,mips,linear?pitch:0,cube,size,movie,found->second.hud,data));
+            capture_record(std::format("{{\"type\":\"texture\",\"resource\":{},\"address\":{},\"width\":{},\"height\":{},\"depth\":{},\"format\":{},\"mips\":{},\"pitch\":{},\"cubemap\":{},\"size\":{},\"movie\":{},\"interface\":{},\"interface_ready\":{},\"guest_data\":{}}}",
+                id,json(hex32(address)),width,height,depth,code,mips,linear?pitch:0,cube,size,movie,found->second.hud,renderer.interface_ready(id),data));
         });
         return remember(id);
     }
@@ -734,7 +743,7 @@ struct Gpu::Impl {
             write_color(key,to->second,0,0,w,h);
             texture_bindings={}; // A stage may still hold this address's old RAM texture.
         } else if(dx+width>to->second.width || dy+height>to->second.height)
-            grow_color(to->first,to->second,std::max(dx+width,to->second.width),std::max(dy+height,to->second.height));
+            grow_surface(to->second,std::max(dx+width,to->second.width),std::max(dy+height,to->second.height));
         renderer.copy_region(to->second.identifier,from->second.identifier,sx,sy,dx,dy,width,height);
         if(capture_active) capture_try([&] {capture_record(std::format("{{\"type\":\"blit\",\"command_address\":{},\"source\":{},\"destination\":{},\"source_xy\":[{},{}],\"destination_xy\":[{},{}],\"size\":[{},{}]}}",
             json(hex32(command_address)),from->second.identifier,to->second.identifier,sx,sy,dx,dy,width,height));});
@@ -745,11 +754,16 @@ struct Gpu::Impl {
         auto& result=fences[(fence_head+fence_count)%fences.size()];result.address=address;result.value=value;result.callback=callback;
         renderer.native_context()->End(result.query.Get());++fence_count;++statistics.fences;
     }
-    void poll(bool wait) {
+    bool pending(std::uint32_t address,std::uint32_t issued,std::uint32_t requested) const {
+        // SDK 320997..3209AE and 320AC3..320ACF compare unsigned distances
+        // from the next timestamp, including at wraparound.
+        return issued-requested<issued-memory.load<std::uint32_t>(address);
+    }
+    void poll(bool wait,std::uint32_t timestamp=0,std::uint32_t issued=0,std::uint32_t requested=0) {
         PerfScope scope(renderer.performance(),PerfPhase::gpu_wait,wait?unsigned(PerfGpuWait::idle):unsigned(PerfGpuWait::poll));
         const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
         if(wait) renderer.native_context()->Flush();
-        while(fence_count) {
+        while(fence_count && (!timestamp || pending(timestamp,issued,requested))) {
             BOOL finished=FALSE;
             const auto status=renderer.native_context()->GetData(fences[fence_head].query.Get(),&finished,sizeof(finished),wait?0:D3D11_ASYNC_GETDATA_DONOTFLUSH);
             checked_gpu(status);
@@ -1001,11 +1015,12 @@ void Gpu::invalidate_memory(std::uint32_t address,std::uint32_t size) {
         g.renderer.release_target(surface.identifier);item=g.targets.erase(item);++g.statistics.target_evictions;
     }
 }
-void Gpu::capture_frame(const std::filesystem::path& directory,std::string_view source_sha256) {
+void Gpu::capture_frame(const std::filesystem::path& directory,std::string_view source_sha256,std::function<void()> snapshot) {
     auto& g=*impl_;
     if(directory.empty() || g.capture.pending) throw std::runtime_error("A frame capture is already pending or its directory is empty");
     if(!directory.parent_path().empty()) std::filesystem::create_directories(directory.parent_path());
     if(!std::filesystem::create_directory(directory)) throw std::runtime_error("Frame capture directory already exists");
+    g.capture_request=g.statistics.flips;g.capture_snapshot=std::move(snapshot);
     g.capture={directory,true};g.capture_active=false;g.capture_source=source_sha256;
     g.capture_bytes=g.capture_text_bytes=g.capture_image_bytes=g.capture_first_frame=0;g.capture_draws=0;g.capture_textures.clear();
     g.capture_try([&] {g.capture_manifest();});
@@ -1094,10 +1109,14 @@ void Gpu::submit(std::uint32_t begin,std::uint32_t end,std::uint32_t callsite) {
 }
 bool Gpu::busy() {auto& g=*impl_;g.poll(false);return g.fence_count!=0;}
 bool Gpu::time_pending(std::uint32_t address,std::uint32_t issued,std::uint32_t requested) {
-    auto& g=*impl_;g.poll(false);
-    // 320997..3209AE compares distances from the SDK's next timestamp. Keep
-    // unsigned subtraction so completed requests also work across 32-bit wrap.
-    return issued-requested<issued-g.memory.load<std::uint32_t>(address);
+    auto& g=*impl_;g.poll(false,address,issued,requested);
+    return g.pending(address,issued,requested);
+}
+void Gpu::wait_time(std::uint32_t address,std::uint32_t issued,std::uint32_t requested) {
+    auto& g=*impl_;
+    g.poll(true,address,issued,requested);
+    if(g.pending(address,issued,requested))
+        throw std::runtime_error(std::format("No submitted GPU fence satisfied timestamp {}",hex32(requested)));
 }
 void Gpu::wait() {auto& g=*impl_;g.emit_arrays();g.flush();g.fence(0,0);g.poll(true);}
 void Gpu::snapshot() {
@@ -1304,10 +1323,11 @@ std::string Gpu::check_texture_cache() {
             expect(std::format("{} {} clip windows count each covered pixel once",exclude?"exclusive":"inclusive",overlap?"overlapping":"disjoint"),matches);
         }
         reg(0x2B4)=0;windows(0x2C0,7U<<16,7U<<16);windows(0x2E0,7U<<16,7U<<16);
-        for(unsigned width:{8U,16U,24U}) for(bool vertical:{false,true}) {
+        for(unsigned width:{8U,12U,16U,24U}) for(bool vertical:{false,true}) for(bool edge:{false,true}) {
+            if(width!=12 && edge!=(width==16)) continue;
             reg(0x380)=width;reg(0x308)=1;reg(0x39C)=0x405; // Culling never applies to lines.
             const auto state=gpu_render_state(g.registers[0],2);
-            std::array<Vertex,2> ends{};const float at=width==16?0:-0.125f; // Row edge 4, or the centre of row 4.
+            std::array<Vertex,2> ends{};const float at=edge?0:-0.125f; // Row edge 4, or the centre of row 4.
             for(unsigned i=0;i<2;++i) {
                 const float along=i?1.5f:-1.5f;
                 ends[i].position=vertical?Float4{-at,along,0,1}:Float4{along,at,0,1};ends[i].color={0.25f,0,0,1};
@@ -1316,10 +1336,10 @@ std::string Gpu::check_texture_cache() {
             const auto image=renderer.readback();bool matches=true;
             for(unsigned y=0;y<8;++y) for(unsigned x=0;x<8;++x) {
                 const int across=int(vertical?x:y);
-                const bool inside=width==8?across==4:width==16?across==3 || across==4:across>=3 && across<=5;
+                const bool inside=std::abs(across+0.5f-(edge?4.0f:4.5f))<width/16.0f;
                 matches&=std::to_integer<unsigned>(image.rgba[(y*8+x)*4])==(inside?64:0);
             }
-            expect(std::format("{} line covers {} pixels",vertical?"vertical":"horizontal",width/8),matches);
+            expect(std::format("{} line width {} at pixel {}",vertical?"vertical":"horizontal",width/8.0f,edge?"edge":"center"),matches);
         }
         reg(0x308)=0;
         windows(0x2E0,(3U<<16)|1,(6U<<16)|2);
@@ -1442,7 +1462,10 @@ std::string Gpu::check_texture_cache() {
     bool timestamps=!gpu.time_pending(0x380,21,17) && !gpu.time_pending(0x380,21,15) && gpu.time_pending(0x380,21,19);
     memory.store<std::uint32_t>(0x380,0xFFFFFFFD);
     timestamps&=gpu.time_pending(0x380,3,0xFFFFFFFF);
-    g.fence(0x380,1);gpu.wait();
+    g.fence(0x380,1);g.fence(0x380,2);
+    gpu.wait_time(0x380,3,0xFFFFFFFF);
+    timestamps&=memory.load<std::uint32_t>(0x380)==1 && g.fence_count==1;
+    gpu.wait();
     const auto completed_fences=g.statistics.fences;
     timestamps&=!gpu.time_pending(0x380,3,0xFFFFFFFF) && !gpu.time_pending(0x380,3,1) && gpu.time_pending(0x380,3,3);
     expect("SDK timestamp completion preserves pending, completed and wrapped requests without adding fences",

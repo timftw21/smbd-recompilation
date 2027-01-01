@@ -15,11 +15,13 @@ std::string check_boot(Xbe& image,const std::filesystem::path& disc,std::uint32_
     return boot_report(image,result);
 }
 std::string boot_report(const Xbe& image,const BootResult& result) {
-    const bool passed=result.capture_error.empty() && (result.boundary.empty() || result.boundary=="Native window closed" ||
-        result.boundary.ends_with("execution diagnostic budget exhausted"));
+    const bool exhausted=result.boundary.ends_with("execution diagnostic budget exhausted");
+    const bool passed=result.main_reached && result.frames && result.draws && result.capture_error.empty() &&
+        (result.boundary.empty() || result.boundary=="Native window closed" || exhausted);
     std::ostringstream output;
     output << "{\"format\":\"smbd-boot-v1\",\"sha256\":" << json(image.sha256)
            << ",\"passed\":" << (passed?"true":"false")
+           << ",\"budget_exhausted\":" << (exhausted?"true":"false")
            << ",\"entry_returned\":" << (result.entry_returned ? "true" : "false")
            << ",\"main_reached\":" << (result.main_reached ? "true" : "false")
            << ",\"boundary\":" << json(result.boundary) << ",\"eip\":" << json(hex32(result.cpu.eip))

@@ -28,6 +28,7 @@ DWORD error_code(int value) {
     switch(value) {
     case 0:return 0;case ENOENT:return ERROR_FILE_NOT_FOUND;case ENOTDIR:return ERROR_PATH_NOT_FOUND;
     case EACCES:case EPERM:case ELOOP:case EISDIR:return ERROR_ACCESS_DENIED;case EEXIST:return ERROR_ALREADY_EXISTS;
+    case EOPNOTSUPP:case ENOSYS:return ERROR_NOT_SUPPORTED;
     case ENOSPC:case EDQUOT:return ERROR_DISK_FULL;case EINVAL:case EOVERFLOW:return ERROR_INVALID_PARAMETER;
     case ENOTEMPTY:return ERROR_DIR_NOT_EMPTY;case EROFS:return ERROR_WRITE_PROTECT;
     case ENOMEM:return ERROR_NOT_ENOUGH_MEMORY;case ECANCELED:return ERROR_OPERATION_ABORTED;

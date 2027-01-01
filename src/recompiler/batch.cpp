@@ -160,6 +160,7 @@ void collect_scene_paths(const Function& function,const LoweredFunction& lowered
     // Native bridges execute these original helpers on intermediate scenes.
     if(function.entry==0x14D80) unit.scene_calls.insert(unit.scene_calls.end(),native_menu_helpers.begin(),native_menu_helpers.end());
     if(function.entry==0x13C80) unit.scene_calls.insert(unit.scene_calls.end(),native_goal_queries.begin(),native_goal_queries.end());
+    if(function.entry==0x8C330) unit.scene_calls.insert(unit.scene_calls.end(),native_ball_helpers.begin(),native_ball_helpers.end());
     if(const auto update=banana_draw_update(function.entry)) unit.scene_calls.push_back(update);
     std::ranges::sort(unit.scene_calls);
     unit.scene_calls.erase(std::unique(unit.scene_calls.begin(),unit.scene_calls.end()),unit.scene_calls.end());
@@ -465,6 +466,10 @@ Batch recompile_batch(Xbe& image, std::span<const std::uint32_t> seeds,
                 unit.call_edges.emplace_back(edge.from,*edge.to);
                 schedule(*edge.to);
             }
+            if(function.entry==0x8C330) for(const auto helper:native_ball_helpers) {
+                unit.calls.push_back(helper);
+                schedule(helper);
+            }
             if(const auto update=banana_draw_update(function.entry)) {
                 unit.calls.push_back(update);
                 schedule(update);
@@ -592,10 +597,11 @@ Batch recompile_batch(Xbe& image, std::span<const std::uint32_t> seeds,
     result.compiled = static_cast<std::size_t>(emitted_count);
     result.instructions = instruction_count;
     std::size_t ready_instructions = 0;
-    std::set<std::uint32_t> required_kernel;
+    std::set<std::uint32_t> required_kernel,reachable_kernel;
     bool needs_clock = false, needs_exceptions = false;
     for (const auto& [address, unit] : units) if (unit.emit) {
         required_kernel.insert(unit.kernel.begin(), unit.kernel.end());
+        if(game_reachability.reached.contains(address)) reachable_kernel.insert(unit.kernel.begin(),unit.kernel.end());
         needs_clock |= unit.clock;
         needs_exceptions |= unit.traps;
     }
@@ -717,7 +723,8 @@ Batch recompile_batch(Xbe& image, std::span<const std::uint32_t> seeds,
         if (!first) report << ',';
         first = false;
         const auto import = std::ranges::find(image.imports, ordinal, &KernelImport::ordinal);
-        report << "{\"ordinal\":" << ordinal << ",\"name\":" << json(import->name) << '}';
+        report << "{\"ordinal\":" << ordinal << ",\"name\":" << json(import->name)
+               << ",\"reachable\":" << (reachable_kernel.contains(ordinal)?"true":"false") << '}';
     }
     report << "]},\"call_recovery\":";
     recovery_report(report,recovery_sites,object_pointer_stores,absolute_slot_writes,address_uses,units);

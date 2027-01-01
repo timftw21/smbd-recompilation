@@ -60,7 +60,7 @@ std::string window_diagnostic(SDL_Window* window,const smbd::Renderer& renderer,
     if(!SDL_GetWindowSize(window,&width,&height) || !SDL_GetWindowSizeInPixels(window,&pixel_width,&pixel_height))
         throw std::runtime_error(SDL_GetError());
     const auto utc=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-    return std::format("{{\"format\":\"smbd-window-state-v1\",\"phase\":\"capture_request\",\"utc_ms\":{},\"source_sha256\":{},\"build\":{},\"platform\":{},\"sdl_version\":{},\"video_driver\":{},\"adapter\":{},\"logical_size\":[{},{}],\"pixel_size\":[{},{}],\"pixel_density\":{},\"display_scale\":{},\"fullscreen\":{},\"vsync\":{},\"resolution_scale\":{},\"widescreen\":{},\"aspect_mode\":{},\"requested_aspect_mode\":{},\"audio_muted\":{},\"inputs_automated\":{},\"playing\":{},\"frame\":{},\"session_log\":{},\"refresh_rate\":{},\"logic_hz\":60,\"native_scene_steps\":true,\"interpolation\":false,\"antialiasing\":{},\"anisotropy\":{},\"upscaled_movies\":{},\"upscaled_hud\":{},\"window_title\":{}}}\n",
+    return std::format("{{\"format\":\"smbd-window-state-v1\",\"phase\":\"frame_complete\",\"utc_ms\":{},\"source_sha256\":{},\"build\":{},\"platform\":{},\"sdl_version\":{},\"video_driver\":{},\"adapter\":{},\"logical_size\":[{},{}],\"pixel_size\":[{},{}],\"pixel_density\":{},\"display_scale\":{},\"fullscreen\":{},\"vsync\":{},\"resolution_scale\":{},\"widescreen\":{},\"aspect_mode\":{},\"requested_aspect_mode\":{},\"audio_muted\":{},\"inputs_automated\":{},\"playing\":{},\"frame\":{},\"session_log\":{},\"refresh_rate\":{},\"logic_hz\":60,\"native_scene_steps\":true,\"interpolation\":false,\"antialiasing\":{},\"anisotropy\":{},\"upscaled_movies\":{},\"upscaled_hud\":{},\"window_title\":{}}}\n",
         utc,smbd::json(sha),smbd::json(__DATE__ " " __TIME__),smbd::json(SDL_GetPlatform()),SDL_GetVersion(),smbd::json(SDL_GetCurrentVideoDriver()),smbd::json(renderer.adapter()),
         width,height,pixel_width,pixel_height,SDL_GetWindowPixelDensity(window),SDL_GetWindowDisplayScale(window),
         (SDL_GetWindowFlags(window)&SDL_WINDOW_FULLSCREEN)!=0,settings.vsync,renderer.stats().resolution_scale,aspect!=0,aspect,settings.aspect,muted,automated,playing,frames,smbd::json(smbd::path_text(smbd::diagnostic_log())),settings.refresh_rate,
@@ -404,7 +404,6 @@ int run(int argc,char** argv,bool restarting=false) {
             if(performance.active()) performance.save(directory);
             applied_settings().save(directory/"settings.cfg");
             pending_window_capture=running->capture_status().directory/"window.png";window_capture_error.clear();
-            smbd::write_text(directory/"window.json",window_diagnostic(window.get(),renderer,settings,muted,bool(automation),frames,image.sha256,true,active_aspect),false);
             smbd::diagnostic_record("{\"type\":\"frame_capture_requested\",\"directory\":"+smbd::json(smbd::path_text(running->capture_status().directory))+'}');
             ui.message("Capturing frame: "+smbd::path_text(directory));
         } catch(const std::exception& error) {
@@ -433,6 +432,8 @@ int run(int argc,char** argv,bool restarting=false) {
             try {
                 if(!displayed) throw std::runtime_error("The game window has no drawable area");
                 smbd::save_png(renderer.read_display(),pending_window_capture);
+                smbd::write_text(pending_window_capture.parent_path()/"window.json",
+                    window_diagnostic(window.get(),renderer,settings,muted,bool(automation),frames,image.sha256,true,active_aspect),false);
                 const auto& status=running->capture_status();
                 ui.message("Capture saved"+std::string(status.truncated?" (size limit reached): ":": ")+smbd::path_text(status.directory));
             } catch(const std::exception& error) {

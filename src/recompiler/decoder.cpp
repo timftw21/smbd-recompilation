@@ -1774,13 +1774,18 @@ Function recover(Xbe& image, std::uint32_t address, std::uint32_t instruction_bu
             throw std::runtime_error("Overlapping instruction boundaries at " + hex32(pc));
         const auto category = instruction.decoded.meta.category;
         const auto destination = instruction.target();
-        if ((category == ZYDIS_CATEGORY_CALL || category == ZYDIS_CATEGORY_UNCOND_BR) && !destination) {
-            const auto& operand = instruction.operands[0];
-            if (operand.type == ZYDIS_OPERAND_TYPE_MEMORY && operand.size == 32 &&
-                operand.mem.base == ZYDIS_REGISTER_NONE && operand.mem.index == ZYDIS_REGISTER_NONE &&
-                operand.mem.segment == ZYDIS_REGISTER_DS)
-                if (const auto* import = image.kernel_import(static_cast<std::uint32_t>(operand.mem.disp.value)))
-                    instruction.kernel_ordinal = import->ordinal;
+        // Import values can also be read as data, e.g. a completion callback
+        // pushed on the stack. Keep those references out of the control flow.
+        for (unsigned i=0;i<instruction.decoded.operand_count_visible;++i) {
+            const auto& operand=instruction.operands[i];
+            if (operand.type!=ZYDIS_OPERAND_TYPE_MEMORY || operand.size!=32 ||
+                operand.mem.base!=ZYDIS_REGISTER_NONE || operand.mem.index!=ZYDIS_REGISTER_NONE ||
+                operand.mem.segment!=ZYDIS_REGISTER_DS || !(operand.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) continue;
+            if (const auto* import=image.kernel_import(static_cast<std::uint32_t>(operand.mem.disp.value))) {
+                if (!i && (category==ZYDIS_CATEGORY_CALL || category==ZYDIS_CATEGORY_UNCOND_BR) && !destination)
+                    instruction.kernel_ordinal=import->ordinal;
+                else function.edges.push_back({pc,"kernel-reference",import->ordinal});
+            }
         }
         const auto edge = [&](std::string_view kind, std::optional<std::uint32_t> target) {
             function.edges.push_back({pc, std::string(kind), target});

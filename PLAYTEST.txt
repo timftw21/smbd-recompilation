@@ -11,7 +11,7 @@ arrow keys = menu/D-pad; W/A/S/D = left stick/stage tilt.
 Movement keys apply full tilt, so use short taps for finer control.
 
 Controller: left stick tilts the stage; A confirms, B goes back, Start pauses.
-F1/Esc or the controller Back button opens settings. Keyboard and controller
+F1/Esc opens settings. On a controller, hold Back and press Start to open settings, then press Back to close. Keyboard and controller
 navigation work in the settings menu; game inputs are held neutral while it is open.
 Settings save automatically to data/local/settings.cfg. Resolution, aspect ratio,
 antialiasing, anisotropic filtering, audio, V-sync and fullscreen apply immediately.

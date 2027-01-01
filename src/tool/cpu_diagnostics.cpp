@@ -1,4 +1,5 @@
 #include "pipeline.h"
+#include "video/gpu.h"
 #include "cpu/cpu.h"
 #include "core/frame_step.h"
 #include <algorithm>
@@ -32,15 +33,11 @@ std::string probe_cpu(Xbe& image,const std::filesystem::path& capture,const std:
         original.resize(64*1024*1024);
         image.load_into_ram(original,false);
     } else {
-        File metadata(capture/"capture.json"),snapshot(capture/"guest-memory.bin");
-        if(metadata.size()>4096 || snapshot.size()!=64*1024*1024)
-            throw std::runtime_error("CPU probe capture exceeds its fixed bounds");
-        const auto meta=metadata.read(0,static_cast<std::size_t>(metadata.size()));
-        const std::string_view description(reinterpret_cast<const char*>(meta.data()),meta.size());
-        if(description.find("\"source_sha256\":"+json(image.sha256))==description.npos)
-            throw std::runtime_error("CPU snapshot belongs to another executable");
+        verify_memory_capture(capture,image.sha256);
+        File snapshot(capture/"guest-memory.bin");
+        if(snapshot.size()!=64*1024*1024) throw std::runtime_error("Unexpected guest memory size");
         original=snapshot.read(0,static_cast<std::size_t>(snapshot.size()));
-        snapshot_hash=hash(snapshot,0,snapshot.size());
+        snapshot_hash=sha256(original);
     }
     auto storage=original;Memory memory(0,storage);
     const auto heap_begin=(image.base+image.image_size+4095U)&~4095U;
@@ -71,6 +68,8 @@ std::string probe_cpu(Xbe& image,const std::filesystem::path& capture,const std:
         virtual_hash=hash(virtual_file,0,virtual_file.size());
     }
     const auto recipe_bytes=commands.read(0,static_cast<std::size_t>(commands.size()));
+    const auto recipe_hash=sha256(recipe_bytes);
+    std::string inputs=image.sha256+":"+snapshot_hash+":"+virtual_hash+":"+recipe_hash;
     std::istringstream lines(std::string(reinterpret_cast<const char*>(recipe_bytes.data()),recipe_bytes.size()));
     const auto number=[](std::string text) {
         const bool hex=text.starts_with("0x") || text.starts_with("0X");
@@ -114,7 +113,7 @@ std::string probe_cpu(Xbe& image,const std::filesystem::path& capture,const std:
                 else if(name=="flags") cpu.flags=value;
                 else if(name=="fs_base") cpu.fs_base=value;
                 else if(name=="gs_base") cpu.gs_base=value;
-                else if(name=="mxcsr" && !(value&~0xFFFFU)) cpu.floating.mxcsr=value;
+                else if(name=="mxcsr" && !(value&~guest_mxcsr_mask)) cpu.floating.mxcsr=value;
                 else if(name=="aspect" && value<std::size(display_aspects)) cpu.aspect=static_cast<std::uint8_t>(value);
                 else if(name=="ultrawide" && value<=1) cpu.aspect=value?2:0;
                 else if(name=="unlimited_render_distance" && value<=1) cpu.unlimited_render_distance=value!=0;
@@ -132,8 +131,10 @@ std::string probe_cpu(Xbe& image,const std::filesystem::path& capture,const std:
                     throw std::runtime_error("CPU probe asset load limit exceeded");
                 const auto size=static_cast<std::size_t>(asset.size());
                 asset.read(0,{static_cast<std::byte*>(memory.access(address,size)),size});
+                const auto digest=sha256(Bytes(static_cast<const std::byte*>(memory.access(address,size)),size));
+                inputs+=":"+digest;
                 loaded_bytes+=static_cast<unsigned>(size);
-                record(std::format("{{\"line\":{},\"load\":{},\"address\":{},\"size\":{},\"sha256\":{}}}",line_number,json(path_text(path)),json(hex32(address)),size,json(hash(asset,0,size))));
+                record(std::format("{{\"line\":{},\"load\":{},\"address\":{},\"size\":{},\"sha256\":{}}}",line_number,json(path_text(path)),json(hex32(address)),size,json(digest)));
             }
             else if(command=="read") {
                 const auto address=next(),size=next();
@@ -175,8 +176,8 @@ std::string probe_cpu(Xbe& image,const std::filesystem::path& capture,const std:
         trap=std::format("{{\"vector\":{},\"address\":{},\"resume\":{},\"flags\":{},\"registers\":[{}]}}",
             fault.vector,json(hex32(fault.address)),json(hex32(fault.resume)),json(hex32(cpu.flags)),registers);
     } catch(const std::exception& failure) {error=failure.what();cpu.diagnostic=nullptr;}
-    return std::format("{{\"format\":\"smbd-cpu-probe-v1\",\"passed\":{},\"source_sha256\":{},\"snapshot_sha256\":{},\"virtual_snapshot_sha256\":{},\"virtual_snapshot_bytes\":{},\"recipe_sha256\":{},\"calls\":{},\"loaded_bytes\":{},\"line\":{},\"error\":{},\"eip\":{},\"trap\":{},\"records\":[{}]}}",
-        error.empty(),json(image.sha256),json(snapshot_hash),json(virtual_hash),virtual_bytes,json(hash(commands,0,commands.size())),calls,loaded_bytes,line_number,json(error),json(hex32(cpu.eip)),trap,records.str());
+    return std::format("{{\"format\":\"smbd-cpu-probe-v1\",\"passed\":{},\"source_sha256\":{},\"snapshot_sha256\":{},\"virtual_snapshot_sha256\":{},\"virtual_snapshot_bytes\":{},\"recipe_sha256\":{},\"inputs_sha256\":{},\"calls\":{},\"loaded_bytes\":{},\"line\":{},\"error\":{},\"eip\":{},\"trap\":{},\"records\":[{}]}}",
+        error.empty(),json(image.sha256),json(snapshot_hash),json(virtual_hash),virtual_bytes,json(recipe_hash),json(sha256(std::as_bytes(std::span(inputs)))),calls,loaded_bytes,line_number,json(error),json(hex32(cpu.eip)),trap,records.str());
 }
 std::string check_cpu(Xbe& image) {
     if (!image.supported()) throw std::runtime_error("CPU diagnostics require the supported executable");

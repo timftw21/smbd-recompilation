@@ -8,7 +8,9 @@ inline constexpr std::uint32_t game_dispatcher=0x00014B90;
 // Keep the bridge's accepted entries and whole-game reachability in agreement.
 inline constexpr std::array native_graphics_helpers{
     0x00320410U,0x00322830U,0x00322B40U,0x0031D5C0U,0x0031DC00U,
-    0x00322940U,0x0031AF10U,0x0031D990U,0x0031D9E0U,0x00321BA0U};
+    0x00322940U,0x0031AF10U,0x0031D990U,0x0031D9E0U,0x00321BA0U,
+    0x003208D0U,0x003204E0U};
+inline constexpr std::array native_ball_helpers{0x0008FE80U,0x0008A2C0U,0x0008D530U};
 inline constexpr std::array native_goal_queries{0x00012F30U,0x00013180U};
 // EFFECT update/draw tables 4B2DB0/4B2ED0, slots 1 (HUD) and 3 (world).
 inline constexpr std::uint32_t banana_draw_update(std::uint32_t draw) {

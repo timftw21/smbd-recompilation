@@ -334,22 +334,18 @@ std::set<fs::path> installed_files(const fs::path& root,bool removing=false) {
     if(line!=marker) throw std::runtime_error(removing?"This folder is not a Super Monkey Ball Deluxe installation.":
         "This folder belongs to another program. Choose an empty installation folder.");
     std::set<fs::path> files;
-    while(std::getline(input,line)) files.insert(smbd::install_relative_path(line,true));
+    while(std::getline(input,line)) if(smbd::installed_entry(root,line)) files.insert(smbd::install_relative_path(line,true));
     if(input.bad() || !input.eof()) throw std::runtime_error("Cannot read the installation manifest.");
     return files;
 }
 bool linked(const fs::path& path) {return fs::weakly_canonical(path)!=path;}
-void write_manifest(const fs::path& path,const std::set<fs::path>& files) {
-    std::string text(marker);text+='\n';for(const auto& file:files) text+=smbd::path_text(file)+'\n';
-    smbd::write_text(path,text,false);
-}
 void install(const fs::path& source,const fs::path& chosen,bool copy_disc,std::optional<bool> desktop,bool registration) {
     const auto iso=fs::absolute(expand(smbd::path_text(source)));
     const auto root=installation_root(chosen);
     // GNOME and other GLib desktops hide menu entries whose program path has one.
     if(registration && smbd::path_text(root).contains('%')) throw std::runtime_error("Choose a folder without a % sign in its path.");
     if(fs::exists(root) && !fs::is_directory(root)) throw std::runtime_error("Choose a folder for the game, not a file.");
-    report(1,0,"Checking your game image");smbd::verify_install_disc(iso);cancellation();report(1,100,"Game image verified");
+    report(1,0,"Checking default.xbe in your game image");smbd::verify_install_disc(iso);cancellation();report(1,100,"Game executable verified");
     fs::create_directories(root);
     SetupLock lock(root);
     if(!fs::exists(root/"install-manifest.txt") && !empty_installation_folder(root))
@@ -383,6 +379,7 @@ void install(const fs::path& source,const fs::path& chosen,bool copy_disc,std::o
     if(fs::exists(preferences)) fs::copy_file(preferences,staging/"data/local/settings.cfg");
     else if(steam_deck()) smbd::write_text(staging/"data/local/settings.cfg","fullscreen=1\nrefresh_rate=0\nresolution=1\naspect=1\n",false);
     report(3,0,"Preparing your game files");
+    if(copy_disc) copy_disc=smbd::prepare_disc_copy(root,iso,previous_files.contains("data/local/game.iso"));
     bool reuse_disc=false;
     if(copy_disc && fs::exists(root/"data/local/game.iso") && fs::equivalent(iso,root/"data/local/game.iso"))
         reuse_disc=link((root/"data/local/game.iso").c_str(),(staging/"data/local/game.iso").c_str())==0;
@@ -392,12 +389,13 @@ void install(const fs::path& source,const fs::path& chosen,bool copy_disc,std::o
     fs::permissions(staging/uninstaller,fs::perms::owner_all|fs::perms::group_read|fs::perms::group_exec|fs::perms::others_read|fs::perms::others_exec);
     std::set<fs::path> recorded;for(const auto& entry:entries) recorded.insert(entry.path);
     recorded.insert(uninstaller);recorded.insert("data/local/default.xbe");
-    if(copy_disc || previous_files.contains("data/local/game.iso")) recorded.insert("data/local/game.iso");
-    write_manifest(staging/"install-manifest.txt",recorded);
+    if(copy_disc) recorded.insert("data/local/game.iso");
+    smbd::write_install_manifest(staging/"install-manifest.txt",recorded);
     // Until every file is in place the folder's manifest also lists the previous
     // files, so an interrupted update is repaired by running Setup again.
     auto pending=recorded;pending.insert(previous_files.begin(),previous_files.end());
-    write_manifest(staging/"install-manifest.pending",pending);
+    if(!copy_disc) pending.erase("data/local/game.iso");
+    smbd::write_install_manifest(staging/"install-manifest.pending",pending);
     std::vector<fs::path> files(recorded.begin(),recorded.end());
     files.push_back("data/local/settings.cfg");cancellation();
     if(game_running(root)) throw std::runtime_error("Close the game and its diagnostics, then try installing again.");
@@ -461,7 +459,7 @@ Defaults defaults() {
         std::ifstream input(manifest);std::string line;std::getline(input,line);
         if(line==marker) {
             result.copy=false;
-            while(std::getline(input,line)) if(line=="data/local/game.iso") result.copy=true;
+            while(std::getline(input,line)) if(line.starts_with("data/local/game.iso")) result.copy=true;
             result.desktop=entry_location(desktop_folder()/entry_name)==result.folder;
         }
     }

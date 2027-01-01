@@ -36,6 +36,7 @@
 
 namespace smbd {
 void reset_frame_history();
+void frame_restore_motion(Memory&);
 namespace {
 constexpr std::uint32_t success=0,invalid_handle=0xC0000008,invalid_parameter=0xC000000D,
     no_memory=0xC0000017,conflicting_addresses=0xC0000018,timeout=0x102,
@@ -113,6 +114,7 @@ std::uint32_t file_error(DWORD error) {
     case ERROR_INVALID_PARAMETER:case ERROR_INVALID_NAME:return invalid_parameter;
     case ERROR_DIR_NOT_EMPTY:return 0xC0000101;case ERROR_HANDLE_EOF:return end_of_file;
     case ERROR_WRITE_PROTECT:return write_protected;case ERROR_NOT_ENOUGH_MEMORY:return no_memory;
+    case ERROR_NOT_SUPPORTED:return 0xC00000BB;
     case ERROR_OPERATION_ABORTED:return 0xC0000120;
     default:throw std::runtime_error(std::format("Unmapped native file error {}",error));
     }
@@ -145,7 +147,7 @@ struct Xbox::State {
         std::uint32_t object=0,tib=0,stack=0,stack_size=0,tls_size=0;
         std::uint32_t routine=0,context=0,system=0,id=0,exit_status=0;
         ThreadState state=ThreadState::ready;
-        bool suspended=false,entry=false,disable_boost=false;
+        bool suspended=false,entry=false,boosted=false;
         unsigned suspend_count=0;
         std::uint32_t wait_object=0;
         WaitKind wait_kind=WaitKind::none;
@@ -176,7 +178,7 @@ struct Xbox::State {
         std::string path,share_path,link,pattern;
         std::uint64_t position=0;
         std::uint32_t access=0,share=0,options=0;
-        bool device=false,listing_loaded=false;
+        bool device=false,listing_loaded=false,delete_on_close=false;
         HANDLE native=INVALID_HANDLE_VALUE;
         std::filesystem::path host_path;
         ~OpenFile() {if(native!=INVALID_HANDLE_VALUE) CloseHandle(native);}
@@ -211,7 +213,13 @@ struct Xbox::State {
     XboxHost host;
     Input* input=nullptr;
     std::unique_ptr<Input> owned_input;
-    struct InputHandle {std::uint32_t id=0,port=0;};
+    struct InputHandle {
+        std::uint32_t id=0,port=0;
+        GamepadState last{};
+        bool removed=false;
+        std::uint32_t feedback=0,event=0;
+    };
+    unsigned pending_feedback=0;
     std::array<InputHandle,32> input_handles{};
     std::uint32_t next_input_handle=0xF2000000;
     // Declared before the mixer so its bound sample memory outlives the voices.
@@ -296,6 +304,7 @@ struct Xbox::State {
     bool luma_filter=false;
     std::vector<std::uint32_t> shutdown_registrations;
     std::size_t next_runnable=0;
+    bool reap_threads=false;
     std::uint64_t performance_frequency=1000000000;
     std::chrono::steady_clock::time_point started=std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point quantum_due;
@@ -307,7 +316,7 @@ struct Xbox::State {
     double frame_debt=0,logic_fraction=0,stage_time=0;
     std::uint32_t stage_expected=UINT32_MAX;
     std::uint32_t stage_groups=0;
-    std::vector<FrameCounter> stage_group_clocks;
+    std::uint32_t stage_group_count=0;
     bool in_frame_loop=false,frame_display_paced=false;
     struct Presentation {
         const FramePresentation* layout=nullptr;
@@ -427,6 +436,10 @@ struct Xbox::State {
         memory.store<std::uint16_t>(version,1); memory.store<std::uint16_t>(version+4,5838);
         export_data(322,8); // Retail ABI flags; the host has no devkit peripherals.
         tick_address=export_data(156,4);
+        memory.store<std::uint32_t>(export_data(40,4),3); // Cache partitions 3, 4, 5.
+        // IdexChannelObject is data, never a call target. The native file
+        // service has no IDE interrupt routines or outstanding hardware IRPs.
+        export_data(357,page);
         export_data(164,4); // Cold native launch: no dashboard launch-data page.
         memory.store<std::uint32_t>(export_data(356,4),6); // Standard AV mode: native-resolution SD profile.
         shutdown_head=export_data(0,8);
@@ -736,9 +749,29 @@ struct Xbox::State {
         if(result) cpu.registers[eax]=static_cast<std::uint32_t>(*result);
         if(wide && result) cpu.registers[edx]=static_cast<std::uint32_t>(*result>>32);
     }
+    // Only the scheduler may release a fiber. Waiters, asynchronous file
+    // requests, handles and explicit references can outlive thread exit.
+    void retire_threads() {
+        reap_threads=false;
+        for(std::size_t i=threads.size();i--;) {
+            auto& thread=*threads[i];
+            if(thread.state!=ThreadState::ended) continue;
+            if(thread.fiber) {DeleteFiber(thread.fiber);thread.fiber=nullptr;}
+            if(std::ranges::any_of(pending_io,[&](const auto& request){return request.active && request.issuer==&thread;})) continue;
+            if(thread.stack) {release_allocation(thread.stack);thread.stack=thread.stack_size=0;}
+            const auto address=thread.object;
+            if(object_references[address] || std::ranges::any_of(handles,[&](const auto& h){return h.second.address==address;})) continue;
+            if(current==&thread) current=nullptr;
+            if(frame_thread==&thread) frame_thread=nullptr;
+            objects.erase(address);object_references.erase(address);
+            release_allocation(address&0x0FFFFFFF);
+            threads.erase(threads.begin()+i);
+            if(next_runnable>i) --next_runnable;
+        }
+    }
     Thread& create(std::uint32_t routine,std::uint32_t context,std::uint32_t system,std::uint32_t stack_size,
                    std::uint32_t tls_size,bool suspended,bool entry=false) {
-        if(threads.size()>=64) throw NativeBoundary(current?current->cpu.eip:image.entry,"native thread limit exceeded");
+        if(threads.size()>=64 && std::ranges::count_if(threads,[](const auto& t){return t->state!=ThreadState::ended;})>=64) throw NativeBoundary(current?current->cpu.eip:image.entry,"native thread limit exceeded");
         auto thread=std::make_unique<Thread>();
         thread->host=this; thread->routine=routine; thread->context=context; thread->system=system;
         thread->id=next_thread; next_thread+=4;
@@ -758,7 +791,10 @@ struct Xbox::State {
         memory.store<std::uint32_t>(thread->object+0x1C,stack_base);
         memory.store<std::uint32_t>(thread->object+0x20,thread->stack);
         memory.store<std::uint32_t>(thread->object+0x28,tls_size?tls:0);
-        memory.store<std::uint8_t>(thread->object+0x32,8); memory.store<std::uint8_t>(thread->object+0x70,8);
+        memory.store<std::uint8_t>(thread->object+NativeThreadAbi::priority,8);
+        memory.store<std::uint8_t>(thread->object+NativeThreadAbi::base_priority,8);
+        memory.store<std::uint8_t>(thread->object+NativeThreadAbi::suspend_count,suspended);
+        memory.store<std::uint32_t>(thread->object+NativeThreadAbi::unique_thread,thread->id);
         memory.store<std::uint32_t>(thread->tib,UINT32_MAX);
         memory.store<std::uint32_t>(thread->tib+4,stack_base);
         memory.store<std::uint32_t>(thread->tib+8,thread->stack);
@@ -788,6 +824,7 @@ struct Xbox::State {
         memory.store<std::uint32_t>(cpu.registers[esp],return_sentinel);
         thread->fiber=CreateFiberEx(0,8*1024*1024,FIBER_FLAG_FLOAT_SWITCH,fiber_entry,thread.get());
         if(!thread->fiber) throw std::runtime_error("Cannot create a native thread fiber");
+        objects.emplace(thread->object,Object{Object::Kind::thread,thread->object,thread.get(),{}});
         auto& result=*thread;
         threads.push_back(std::move(thread));
         return result;
@@ -813,6 +850,9 @@ struct Xbox::State {
         }
         catch(const std::exception& error) { if(!host.stopping) host.boundary=error.what(); }
         thread.state=ThreadState::ended;
+        host.memory.store<std::uint8_t>(thread.object+NativeThreadAbi::terminated,1);
+        host.memory.store<std::uint32_t>(thread.object+NativeThreadAbi::exit_status,thread.exit_status);
+        host.reap_threads=true;
         host.signal(thread.object);
         SwitchToFiber(host.scheduler);
         std::terminate();
@@ -970,18 +1010,32 @@ struct Xbox::State {
         for(auto object:objects) consume(object);
         return 0;
     }
-    void resolve_waits(std::chrono::steady_clock::time_point now) {
+    void resolve_waits(std::chrono::steady_clock::time_point now,std::uint32_t event=0,int increment=0) {
         for(auto* wait:object_waiters) {
             if(wait->result) continue;
             if(apc_ready(wait->thread)) wait->result=0xC0;
             else if(wait->thread.due<=now) wait->result=timeout;
-            else wait->result=take_wait(wait->objects,wait->all);
+            else {
+                wait->result=take_wait(wait->objects,wait->all);
+                // KeSetEvent's increment applies only to a waiter released by
+                // this signal. Timeouts and APCs must not raise the priority.
+                if(wait->result && increment>0 && (wait->all?std::ranges::contains(wait->objects,event):wait->objects[*wait->result]==event)) {
+                    const auto object=wait->thread.object;
+                    const int base=memory.load<std::uint8_t>(object+NativeThreadAbi::base_priority);
+                    const int priority=std::min(15,base+std::min(15,increment));
+                    if(!memory.load<std::uint8_t>(object+NativeThreadAbi::disable_boost) &&
+                       priority>memory.load<std::uint8_t>(object+NativeThreadAbi::priority)) {
+                        memory.store<std::uint8_t>(object+NativeThreadAbi::priority,static_cast<std::uint8_t>(priority));
+                        wait->thread.boosted=true;
+                    }
+                }
+            }
             if(wait->result) wait->thread.state=ThreadState::ready;
         }
     }
-    void signal(std::uint32_t address,std::uint32_t value=1) {
+    void signal(std::uint32_t address,std::uint32_t value=1,int increment=0) {
         memory.store<std::uint32_t>(address+4,value);
-        if(value && !object_waiters.empty()) resolve_waits(std::chrono::steady_clock::now());
+        if(value && !object_waiters.empty()) resolve_waits(std::chrono::steady_clock::now(),address,increment);
     }
     std::uint32_t allocate_object() {
         // File, event, semaphore and link objects fit in 128-byte slots. Giving
@@ -1000,6 +1054,7 @@ struct Xbox::State {
     }
     void release_object(std::uint32_t address) {
         if(!objects.contains(address) || object_references[address]) return;
+        if(objects.at(address).kind==Object::Kind::thread) {reap_threads=true;return;}
         if(std::ranges::any_of(handles,[&](const auto& pair) {return pair.second.address==address;})) return;
         const auto physical=address&0x0FFFFFFF;
         const auto pooled=object_pages.find(physical&~(page-1));
@@ -1008,6 +1063,8 @@ struct Xbox::State {
             pooled->second&=~(1U<<((physical&(page-1))/128));
             if(!pooled->second) {release_allocation(pooled->first);object_pages.erase(pooled);}
         }
+        if(const auto& file=objects.at(address).file;file && file->delete_on_close)
+            volumes.at(partition_id(file->path))={};
         objects.erase(address); object_references.erase(address);
     }
     std::uint32_t dispatcher_owner(std::uint32_t address) const {
@@ -1128,6 +1185,7 @@ struct Xbox::State {
         return rate?std::max(60U,rate):0;
     }
     void begin_frame(std::uint32_t loop) {
+        frame_restore_motion(memory);
         const auto now=FrameClock::Clock::now();
         const auto mode=memory.load<std::uint32_t>(0x6C9364);
         const auto scene=memory.load<std::uint16_t>(0x6C9288);
@@ -1205,8 +1263,8 @@ struct Xbox::State {
         crossing.pending=false;finish(cpu,0,1);return true;
     }
     void sample_goals(Cpu& cpu) {
-        // Goal triggers test a swept segment. Check each actual physics step,
-        // then deliver the crossing once to the original 60 Hz INFO controller.
+        // A live sweep covers the entire committed tick. Only replay has
+        // independently sampled segments between ticks.
         const auto saved=cpu.registers;const auto flags=cpu.flags,pc=cpu.eip;
         if(saved[esp]<current->stack+0x100) throw NativeBoundary(0x13180,"goal query exhausted its guest stack");
         const auto stack=saved[esp]-0x100;
@@ -1223,7 +1281,7 @@ struct Xbox::State {
                 // Replay metadata can already carry the goal flag before its
                 // interpolated position crosses the plane. INFO still needs
                 // that geometric crossing to start the replay celebration.
-                if(crossing.pending || (!replay && !kind && (memory.load<std::uint32_t>(ball+0x98)&0x100))) continue;
+                if((!replay && !frame_step.logic) || crossing.pending || (!replay && !kind && (memory.load<std::uint32_t>(ball+0x98)&0x100))) continue;
                 // 13D66..13D82: ECX=ball, three caller-cleaned output pointers
                 // for goal ID, animation group and one-byte goal type. The
                 // separate 13CEB query uses ECX and only the goal-ID pointer.
@@ -1244,24 +1302,29 @@ struct Xbox::State {
     void sample_stage_time(Cpu& cpu) {
         const auto count=memory.load<std::uint32_t>(0x72FF80);
         const bool advance=!(memory.load<std::uint8_t>(0x72FF9C)&5);
-        if(count!=stage_expected) stage_time=static_cast<std::int32_t>(count);
-        else if(advance) stage_time+=frame_step.delta;
+        // 811A8 reads before 81243 increments. Only extrapolate between
+        // rule calls. A reset or a paused counter must never inherit drift.
+        if(frame_step.logic || count!=stage_expected) stage_time=static_cast<std::int32_t>(count);
+        else if(advance) stage_time=double(static_cast<std::int32_t>(count))-1+frame_step.phase;
         stage_expected=count+(advance && frame_step.logic?1U:0U);
         cpu.floating.xmm[0][0]=std::bit_cast<std::uint32_t>(static_cast<float>(stage_time));
     }
     void sample_stage_group_time(Cpu& cpu) {
+        // The game has already placed the exact (possibly replay-derived)
+        // clock in XMM2. Never replace that sample at a simulation boundary.
+        if(frame_step.logic || ((memory.load<std::uint32_t>(0x6C7D00)&0x100) && memory.load<std::uint8_t>(0x477E20))) return;
         const auto groups=memory.load<std::uint32_t>(0x72FF78);
         const auto count_groups=memory.load<std::uint32_t>(memory.load<std::uint32_t>(0x730130)+8);
-        if(groups!=stage_groups || count_groups!=stage_group_clocks.size()) {
+        if(groups!=stage_groups || count_groups!=stage_group_count) {
             if(count_groups>4096) throw NativeBoundary(0x7F5E2,"stage animation group count exceeds its bound");
-            stage_group_clocks.assign(count_groups,{});stage_groups=groups;
+            stage_group_count=count_groups;stage_groups=groups;
         }
         const auto group=cpu.registers[esi];
-        if(group<stage_groups || (group-stage_groups)%0xA4 || (group-stage_groups)/0xA4>=stage_group_clocks.size())
+        if(group<stage_groups || (group-stage_groups)%0xA4 || (group-stage_groups)/0xA4>=stage_group_count)
             throw NativeBoundary(0x7F5E2,"stage animation clock is outside its group array");
         constexpr int speeds[]={1,0,-1,2,-2,0,0,0};
         const auto speed=memory.load<std::uint8_t>(0x72FF9C)&5?0:speeds[memory.load<std::uint32_t>(group)&7];
-        const auto time=stage_group_clocks[(group-stage_groups)/0xA4].sample(memory.load<std::uint32_t>(group+4),speed);
+        const auto time=static_cast<std::int32_t>(memory.load<std::uint32_t>(group+4))+double(frame_step.phase)*speed;
         const auto hz=std::bit_cast<float>(memory.load<std::uint32_t>(0x6C7F48));
         cpu.floating.xmm[2][0]=std::bit_cast<std::uint32_t>(static_cast<float>(time/hz));
     }
@@ -1375,6 +1438,56 @@ struct Xbox::State {
         return match;
     }
 #endif
+    struct Volume {
+        static constexpr std::uint64_t units(std::uint64_t bytes) {return bytes/16384+(bytes%16384!=0);}
+        std::uint64_t capacity=0,used=0;
+        std::map<std::filesystem::path,std::uint64_t> allocations;
+        void update(const std::filesystem::path& path,std::uint64_t count) {
+            auto& previous=allocations[path];
+            used=used-previous+count;previous=count;
+            if(!count) allocations.erase(path);
+        }
+        std::uint64_t available() const {return capacity-std::min(capacity,used);}
+        bool fits(const std::filesystem::path& path,std::uint64_t bytes) const {
+            const auto found=allocations.find(path);
+            return units(bytes)<=available()+(found==allocations.end()?0:found->second);
+        }
+    };
+    std::array<Volume,6> volumes;
+    static unsigned partition_id(std::string_view name) {
+        // Only called after writable_path has validated the partition.
+        return name[std::string_view("\\Device\\Harddisk0\\Partition").size()]-'0';
+    }
+    Volume& volume(std::string_view name) {
+        const auto index=partition_id(name);
+        auto& usage=volumes.at(index);
+        if(usage.capacity) return usage;
+        const auto root=index==1?user_root:user_root/"CACHE"/("PARTITION"+std::to_string(index));
+        // Read directory metadata once. Thereafter each native write updates
+        // the affected entry, including reservations beyond logical EOF.
+        Volume initial;
+        initial.capacity=Volume::units(index==1?0x131F00000ULL:0x2EE00000ULL);
+        if(!std::filesystem::exists(root)) {usage=std::move(initial);return usage;}
+        for(auto it=std::filesystem::recursive_directory_iterator(root);it!=std::filesystem::recursive_directory_iterator{};++it) {
+            const auto& path=it->path();
+            if((index==1 && !it.depth() && (path.filename()=="CACHE" || path.filename()=="storage.key")) ||
+                (GetFileAttributesW(path.c_str())&FILE_ATTRIBUTE_REPARSE_POINT)) {
+                it.disable_recursion_pending();continue;
+            }
+            if(it->is_directory()) initial.update(path,1);
+            else if(it->is_regular_file()) initial.update(path,Volume::units(it->file_size()));
+        }
+        usage=std::move(initial);
+        return usage;
+    }
+    void update_allocation(const OpenFile& file) {
+        FILE_STANDARD_INFO info{};
+        if(!GetFileInformationByHandleEx(file.native,FileStandardInfo,&info,sizeof(info))) {
+            volumes.at(partition_id(file.path))={};
+            return;
+        }
+        volume(file.path).update(file.host_path,info.Directory?1:Volume::units(std::max(info.AllocationSize.QuadPart,info.EndOfFile.QuadPart)));
+    }
     std::optional<std::filesystem::path> writable_path(std::string_view name) {
         constexpr std::string_view root="\\DEVICE\\HARDDISK0\\PARTITION";
         const auto key=folded(name);
@@ -1420,7 +1533,19 @@ struct Xbox::State {
         }
         return path;
     }
+    void complete_feedback() {
+        if(!pending_feedback) return;
+        for(auto& pad:input_handles) if(pad.feedback) {
+            memory.store<std::uint32_t>(pad.feedback,success);
+            if(pad.event) {
+                signal(pad.event);
+                --object_references.at(pad.event);release_object(pad.event);
+            }
+            pad.feedback=pad.event=0;--pending_feedback;
+        }
+    }
     void update_input() {
+        complete_feedback();
         if(!input) {
             input=host.input;
             if(!input) {owned_input=std::make_unique<Input>();input=owned_input.get();}
@@ -1428,7 +1553,13 @@ struct Xbox::State {
         input->update();
         constexpr std::uint32_t gamepad_type=0x0034148C;
         const auto mask=input->connected(),previous=memory.load<std::uint32_t>(gamepad_type);
-        memory.store<std::uint32_t>(gamepad_type+4,memory.load<std::uint32_t>(gamepad_type+4)|(previous^mask));
+        // Report physical swaps even if player one's keyboard keeps bit 0 set.
+        const auto changes=input->take_changes()|(previous^mask);
+        memory.store<std::uint32_t>(gamepad_type+4,memory.load<std::uint32_t>(gamepad_type+4)|changes);
+        for(auto& pad:input_handles) if(pad.id && !pad.removed) {
+            pad.removed=(changes&(1U<<pad.port))!=0;
+            if(!pad.removed) pad.last=input->state(pad.port);
+        }
         memory.store<std::uint32_t>(gamepad_type,mask);
     }
     // Deluxe's pad reader 2BE50 cuts 5898 from every axis and stretches the rest
@@ -1496,7 +1627,7 @@ struct Xbox::State {
             if(!(input->connected()&(1U<<port))) {last_error(1167);finish(cpu,16,0);return;}
             const auto available=std::ranges::find(input_handles,0U,&InputHandle::id);
             if(available==input_handles.end() || next_input_handle>=0xF2FFFFFF) {last_error(8);finish(cpu,16,0);return;}
-            *available={++next_input_handle,port};finish(cpu,16,available->id);return;
+            *available={++next_input_handle,port,input->state(port)};finish(cpu,16,available->id);return;
         }
         const auto handle=argument(cpu,0);
         const auto found=std::ranges::find(input_handles,handle,&InputHandle::id);
@@ -1508,25 +1639,32 @@ struct Xbox::State {
         const auto output=argument(cpu,1);
         if(address==0x003422A4) {
             memory.access(output,22);
-            if(!valid || !(input->connected()&(1U<<found->port))) {finish(cpu,8,1167);return;}
-            const auto& state=input->state(found->port);
+            if(!valid) {finish(cpu,8,1167);return;}
+            // 3422C3..342305 still copies the cached report after removal.
+            const auto& state=found->last;
             memory.store<std::uint32_t>(output,state.packet);memory.store<std::uint16_t>(output+4,state.buttons);
             for(unsigned i=0;i<8;++i) memory.store<std::uint8_t>(output+6+i,state.analog[i]);
             for(unsigned i=0;i<4;++i) memory.store<std::uint16_t>(output+14+i*2,static_cast<std::uint16_t>(
                 host.gamecube_sticks?gamecube_axis(found->port,i,state.axes[i]):state.axes[i]));
-            finish(cpu,8,0);return;
+            finish(cpu,8,found->removed?1167:0);return;
         }
         if(address==0x00342317) {
             memory.access(output,70);
             const auto event_handle=memory.load<std::uint32_t>(output+4);
-            if(event_handle && (!handles.contains(event_handle) || handles.at(event_handle).kind!=Object::Kind::event)) {
-                memory.store<std::uint32_t>(output,6);finish(cpu,8,6);return;
-            }
-            const auto status=valid?input->rumble(found->port,memory.load<std::uint16_t>(output+66),memory.load<std::uint16_t>(output+68)):1167U;
+            const auto event=handles.find(event_handle);
+            const auto notify=event!=handles.end() && event->second.kind==Object::Kind::event?event->second.address:0;
+            if(!notify) memory.store<std::uint32_t>(output+4,0); // 342D19
+            memory.store<std::uint32_t>(output+12,notify);
+            const auto status=valid && !found->removed?input->rumble(found->port,memory.load<std::uint16_t>(output+66),memory.load<std::uint16_t>(output+68)):1167U;
             memory.store<std::uint8_t>(output+64,0);memory.store<std::uint8_t>(output+65,6);
-            memory.store<std::uint32_t>(output,status);
-            if(event_handle) signal(handles.at(event_handle).address);
-            finish(cpu,8,status);return;
+            // SDL accepted the effect. Publish completion on the following
+            // device poll or scheduler pass, retaining the event until then.
+            if(!status) {
+                found->feedback=output;found->event=notify;++pending_feedback;
+                if(notify) ++object_references[notify];
+            } else if(notify) signal(notify);
+            memory.store<std::uint32_t>(output,status?status:997U);
+            finish(cpu,8,status?status:997U);return;
         }
         throw NativeBoundary(address,"native input API is unbound");
     }
@@ -1541,7 +1679,7 @@ struct Xbox::State {
         cpu.registers[esp]=stack;cpu.registers[ecx]=0x0032B6B0;
         invoke_native(cpu,memory,entry);
         if(cpu.eip!=return_pc || cpu.registers[esp]!=stack+4+arguments.size()*4)
-            throw NativeBoundary(entry,"original graphics setup helper has an unexpected ABI");
+            throw NativeBoundary(entry,"original graphics helper has an unexpected ABI");
         const auto result=cpu.registers[eax];
         cpu.registers=registers;cpu.registers[eax]=result;cpu.flags=flags;cpu.eip=pc;
     }
@@ -1662,9 +1800,21 @@ struct Xbox::State {
         }
         if(api=="D3D_IsBusy") {finish(cpu,0,gpu->busy()?1:0);return;}
         if(api=="D3D_BlockOnTime") {
-            const auto issued=memory.load<std::uint32_t>(context+0x2C);
-            if(gpu->time_pending(memory.load<std::uint32_t>(context+0x30),issued,argument(cpu,0))) {
-                submit_graphics();gpu->wait();
+            auto issued=memory.load<std::uint32_t>(context+0x2C);
+            const auto address=memory.load<std::uint32_t>(context+0x30),requested=argument(cpu,0);
+            if(gpu->time_pending(address,issued,requested)) {
+                // 3209B4..3209CB: a request for the next timestamp must
+                // issue it first. Keep the SDK's ring and record lookup.
+                if(requested==issued) {
+                    constexpr std::array flags{0U};
+                    graphics_helper(cpu,0x003208D0,0x003209BF,flags);
+                    issued=memory.load<std::uint32_t>(context+0x2C);
+                }
+                cpu.registers[eax]=requested;
+                graphics_helper(cpu,0x003204E0,0x003209C7);
+                if(cpu.registers[eax]) {
+                    submit_graphics();gpu->wait_time(address,issued,requested);
+                }
             }
             finish(cpu,8);return;
         }
@@ -1871,6 +2021,7 @@ struct Xbox::State {
                 std::filesystem::remove_all(*path);
             }
             std::filesystem::create_directories(*path);
+            volumes[3]={};
             const auto [link,inserted]=links.emplace("\\??\\Z:",target);
             if(!inserted && folded(link->second)!=folded(target)) throw NativeBoundary(address,"utility drive is mounted to another title");
             finish(cpu,4,1);return;
@@ -1898,8 +2049,10 @@ struct Xbox::State {
         if(existed && disposition==0 && !(access&DELETE)) return access_denied;
         if(existed && disposition>=4 && !(access&FILE_WRITE_DATA)) return access_denied;
         if((options&1) && !existed && (disposition==2 || disposition==3)) {
+            if(!volume(name).available()) return 0xC000007F;
             if(!CreateDirectoryW(path->c_str(),nullptr)) return file_error(GetLastError());
             attributes=GetFileAttributesW(path->c_str());
+            volume(name).update(*path,1);
         }
         const bool directory=attributes!=INVALID_FILE_ATTRIBUTES && (attributes&FILE_ATTRIBUTE_DIRECTORY)!=0;
         if((options&1) && !directory) return existed?0xC0000103:0xC000003A;
@@ -1912,7 +2065,9 @@ struct Xbox::State {
         if(native==INVALID_HANDLE_VALUE) return file_error(GetLastError());
         auto file=std::make_shared<OpenFile>();file->native=native;file->host_path=*path;
         file->path=name;file->access=access;file->share=share;file->options=options;
+        file->delete_on_close=(options&0x1000)!=0;
         file->entry.attributes=static_cast<std::uint8_t>(directory?0x10:0x20);
+        if(!directory && (!existed || !disposition || disposition>=4)) update_allocation(*file);
         const auto base=allocate_object();
         if(!base) return no_memory;
         const auto address=base|0x80000000U,handle=next_handle;next_handle+=4;
@@ -2081,6 +2236,7 @@ struct Xbox::State {
                 // The cache keeps original bytes; corrections apply to each delivery.
                 correct_read(*request.file,request.offset,std::span(static_cast<std::byte*>(memory.access(request.buffer,transferred)),transferred));
             }
+            if(request.ordinal==236) update_allocation(*request.file);
             io_status(request.status,result,transferred);
             signal(request.file_object+0x38);
             if(request.event) signal(request.event);
@@ -2091,6 +2247,7 @@ struct Xbox::State {
                     request.file->options,request.requested,request.offset,request.buffer});
             }
             const auto file_object=request.file_object,event=request.event;
+            if(request.issuer->state==ThreadState::ended) reap_threads=true;
             request.file.reset();request.active=false;--pending_io_count;
             for(auto address:{file_object,event}) if(address) {
                 --object_references.at(address);release_object(address);
@@ -2279,6 +2436,7 @@ struct Xbox::State {
                 else if(Ordinal==236 && file.native==INVALID_HANDLE_VALUE) result=write_protected;
                 else if(!(file.access&transfer_rights)) result=access_denied;
                 else if(!valid_file_transfer(file,offset,length)) result=invalid_parameter;
+                else if(Ordinal==236 && length && !volume(file.path).fits(file.host_path,offset+length)) result=0xC000007F;
                 else if(!(file.options&0x30)) {
                     finish(cpu,cleanup,queue_io(cpu,found->second,Ordinal==236,offset));return;
                 } else if(file.native!=INVALID_HANDLE_VALUE) {
@@ -2289,6 +2447,7 @@ struct Xbox::State {
                         BOOL completed;DWORD native_written=0;
                         if constexpr(Ordinal==219) completed=ReadFile(file.native,buffer,length,&native_written,nullptr);
                         else completed=WriteFile(file.native,buffer,length,&native_written,nullptr);
+                        if constexpr(Ordinal==236) if(completed) update_allocation(file);
                         written=native_written;
                         if(!completed) result=file_error(GetLastError());
                         else if constexpr(Ordinal==219) {if(!written && length) result=end_of_file;}
@@ -2394,6 +2553,7 @@ struct Xbox::State {
                     else {
                         const auto size=memory.load<std::uint64_t>(argument(cpu,2));
                         if(size>INT64_MAX) result=invalid_parameter;
+                        else if(!volume(file.path).fits(file.host_path,size)) result=0xC000007F;
                         else if(type==19) {
                             FILE_ALLOCATION_INFO information{};information.AllocationSize.QuadPart=static_cast<LONGLONG>(size);
                             if(!SetFileInformationByHandle(file.native,FileAllocationInfo,&information,sizeof(information))) result=file_error(GetLastError());
@@ -2401,12 +2561,14 @@ struct Xbox::State {
                             FILE_END_OF_FILE_INFO information{};information.EndOfFile.QuadPart=static_cast<LONGLONG>(size);
                             if(!SetFileInformationByHandle(file.native,FileEndOfFileInfo,&information,sizeof(information))) result=file_error(GetLastError());
                         }
+                        if(result==success) update_allocation(file);
                     }
                 } else if(type==13) {
                     if(argument(cpu,3)<1) result=buffer_too_small;
                     else {
                         FILE_DISPOSITION_INFO information{memory.load<std::uint8_t>(argument(cpu,2))!=0};
                         if(!SetFileInformationByHandle(file.native,FileDispositionInfo,&information,sizeof(information))) result=file_error(GetLastError());
+                        else file.delete_on_close=information.DeleteFile;
                     }
                 } else if(type==4) {
                     if(argument(cpu,3)<36) result=buffer_too_small;
@@ -2433,8 +2595,9 @@ struct Xbox::State {
                             ULARGE_INTEGER free{},total{};
                             if(!GetDiskFreeSpaceExW(user_root.c_str(),&free,&total,nullptr)) result=file_error(GetLastError());
                             else {
-                                const auto capacity=std::min<std::uint64_t>(0x131F00000,total.QuadPart);
-                                memory.store<std::uint64_t>(output,capacity/16384);memory.store<std::uint64_t>(output+8,std::min(capacity,free.QuadPart)/16384);
+                                const auto& usage=volume(file.path);
+                                memory.store<std::uint64_t>(output,usage.capacity);
+                                memory.store<std::uint64_t>(output+8,std::min<std::uint64_t>(usage.available(),free.QuadPart/16384));
                                 memory.store<std::uint32_t>(output+16,32);memory.store<std::uint32_t>(output+20,512);written=24;
                             }
                         } else {
@@ -2721,16 +2884,19 @@ struct Xbox::State {
         } else if constexpr(Ordinal==143) {
             const auto target=argument(cpu,0);
             const auto increment=static_cast<std::int32_t>(argument(cpu,1));
-            const auto previous=memory.load<std::uint8_t>(target+0x70);
-            memory.store<std::uint8_t>(target+0x70,static_cast<std::uint8_t>(std::clamp(8+increment,1,15)));
+            const auto previous=memory.load<std::uint8_t>(target+NativeThreadAbi::base_priority);
+            const auto priority=static_cast<std::uint8_t>(8+std::clamp(increment,-7,7));
+            memory.store<std::uint8_t>(target+NativeThreadAbi::base_priority,priority);
+            memory.store<std::uint8_t>(target+NativeThreadAbi::priority,priority);
             finish(cpu,8,static_cast<std::uint32_t>(previous)-8);
         } else if constexpr(Ordinal==124) {
-            finish(cpu,4,static_cast<std::uint32_t>(memory.load<std::uint8_t>(argument(cpu,0)+0x70))-8);
+            finish(cpu,4,static_cast<std::uint32_t>(memory.load<std::uint8_t>(argument(cpu,0)+NativeThreadAbi::base_priority))-8);
         } else if constexpr(Ordinal==144) {
             const auto target=argument(cpu,0);
             const auto found=std::ranges::find_if(threads,[&](const auto& thread){return thread->object==target;});
             if(found==threads.end()) throw NativeBoundary(cpu.eip,"disable-boost target is not a native thread");
-            const auto previous=(*found)->disable_boost;(*found)->disable_boost=argument(cpu,1)!=0;
+            const auto previous=memory.load<std::uint8_t>(target+NativeThreadAbi::disable_boost);
+            memory.store<std::uint8_t>(target+NativeThreadAbi::disable_boost,argument(cpu,1)!=0);
             finish(cpu,8,previous?1U:0U);
         } else if constexpr(Ordinal==224 || Ordinal==231) {
             const auto handle=argument(cpu,0),output=argument(cpu,1);
@@ -2743,6 +2909,7 @@ struct Xbox::State {
                 ++target->suspend_count;
             } else if(previous) --target->suspend_count;
             target->suspended=target->suspend_count!=0;
+            memory.store<std::uint8_t>(target->object+NativeThreadAbi::suspend_count,static_cast<std::uint8_t>(target->suspend_count));
             if(output) memory.store<std::uint32_t>(output,previous);
             finish(cpu,8,success);
             if(target==current && target->suspended) yield();
@@ -2809,7 +2976,7 @@ struct Xbox::State {
             memory.store<std::uint8_t>(address+3,0); finish(cpu,4,cancelled);
         } else if constexpr(Ordinal==145) {
             const auto address=argument(cpu,0),prior=memory.load<std::uint32_t>(address+4);
-            signal(address); finish(cpu,12,prior);
+            signal(address,1,static_cast<std::int32_t>(argument(cpu,1)));finish(cpu,12,prior);
         } else if constexpr(Ordinal==189 || Ordinal==193) {
             const auto attributes=argument(cpu,1),initial=argument(cpu,Ordinal==189?3:2);
             if(attributes && memory.load<std::uint32_t>(attributes+4)) throw NativeBoundary(cpu.eip,"named dispatcher objects require namespace support");
@@ -3011,9 +3178,11 @@ struct Xbox::State {
             bool pending=false;
             const auto now=std::chrono::steady_clock::now();
             if(now>=deadline) { boundary="Native boot wall-clock budget exhausted"; break; }
+            if(reap_threads) retire_threads();
             try {
                 if(host.poll && !host.poll(simulation_steps)) {boundary="Native window closed";break;}
                 dispatch_io();
+                complete_feedback();
                 dispatch_timers();
                 dispatch_video(std::chrono::steady_clock::now());
                 if(!dpcs.empty()) for(auto& candidate:threads) if(candidate->state!=ThreadState::ended && !candidate->suspended) {
@@ -3032,7 +3201,7 @@ struct Xbox::State {
                         candidate->state=ThreadState::ready;
                     else { earliest=std::min(earliest,candidate->due); continue; }
                 }
-                const auto priority=memory.load<std::uint8_t>(candidate->object+0x70);
+                const auto priority=memory.load<std::uint8_t>(candidate->object+NativeThreadAbi::priority);
                 if(!selected || priority>selected_priority) {
                     selected=candidate.get();selected_priority=priority;selected_index=index;
                 }
@@ -3054,6 +3223,13 @@ struct Xbox::State {
             diagnostic_guest(&selected->cpu);
             {PerfScope guest_scope(host.performance,PerfPhase::guest);SwitchToFiber(selected->fiber);}
             diagnostic_guest(nullptr);
+            if(selected->boosted && selected->state==ThreadState::ready) {
+                const auto object=selected->object;
+                const auto base=memory.load<std::uint8_t>(object+NativeThreadAbi::base_priority);
+                const auto priority=memory.load<std::uint8_t>(object+NativeThreadAbi::priority);
+                if(priority>base) memory.store<std::uint8_t>(object+NativeThreadAbi::priority,priority-1);
+                selected->boosted=priority>base+1;
+            }
         }
         BootResult result;
         result.simulation_steps=simulation_steps;result.timing_epochs=timing_epochs;
@@ -3078,7 +3254,7 @@ struct Xbox::State {
             for(const auto& [address,block]:allocations)
                 result.allocations.push_back({address,block.size,static_cast<std::uint32_t>(std::ranges::count_if(block.pages,[](auto protect){return protect!=0;})*page),block.protect});
         }
-        result.threads_created=static_cast<std::uint32_t>(threads.size());
+        result.threads_created=next_thread/4-1;
         result.vblank_callbacks=vblank_callbacks;
         for(const auto& thread:threads) {
             const auto state=std::array{"ready","running","waiting","ended"}[static_cast<unsigned>(thread->state)];
@@ -3151,6 +3327,10 @@ std::string check_services(Xbe& image,const std::filesystem::path& disc,const st
             Waiter first{s,a,all_a},second{s,b,all_b};
             const auto resume=[&](Waiter& w) {s.current=&w.thread;SwitchToFiber(w.fiber);s.current=&issuer;};
             for(auto* w:{&first,&second}) {
+                w->thread.object=scratch+(w==&first?0x1000:0x1200);
+                memory.store<std::uint8_t>(w->thread.object+NativeThreadAbi::base_priority,8);
+                memory.store<std::uint8_t>(w->thread.object+NativeThreadAbi::priority,8);
+                memory.store<std::uint8_t>(w->thread.object+NativeThreadAbi::disable_boost,w==&second);
                 w->thread.tib=scratch;w->fiber=CreateFiberEx(0,256*1024,FIBER_FLAG_FLOAT_SWITCH,Waiter::run,w);
                 require(w->fiber!=nullptr,"allocate waiter fiber");resume(*w);
             }
@@ -3173,7 +3353,11 @@ std::string check_services(Xbe& image,const std::filesystem::path& disc,const st
             require(call(145,{sync_obj,0,0})==0 && call(225,{sync,scratch+4})==success && memory.load<std::uint32_t>(scratch+4)==0,
                 "each synchronization signal consumes one released wait");
         },single,false,0,single,false,0);
-        exercise([&] {call(225,{notify,0});call(186,{notify});},both,false,1,notification,false,0);
+        exercise([&] {
+            call(145,{notify_obj,2,0});call(186,{notify});
+            require(memory.load<std::uint8_t>(scratch+0x1000+NativeThreadAbi::priority)==10 &&
+                    memory.load<std::uint8_t>(scratch+0x1200+NativeThreadAbi::priority)==8,"event increment respects disabled boosts");
+        },both,false,1,notification,false,0);
         exercise([&] {
             call(225,{sync,0});
             require(memory.load<std::uint32_t>(sync_obj+4)==1,"incomplete wait-all preserves signalled event");
@@ -3392,10 +3576,12 @@ std::string check_services(Xbe& image,const std::filesystem::path& disc,const st
     require(file_write_through(s.handles.at(writable_handle).file->native),"synchronous save opened with native write-through");
     const auto metadata=scratch+0x400;
     memory.store<std::uint64_t>(metadata,65536);
-    require(call(226,{writable_handle,scratch+0x20,metadata,8,19})==success,"reserve 64 KiB on empty file");
+    const auto reserve_status=call(226,{writable_handle,scratch+0x20,metadata,8,19});
+    require(reserve_status==success || reserve_status==0xC00000BB,"reservation must succeed or report unsupported storage");
+    const auto reserved=reserve_status==success?65536U:0U;
     for(unsigned type:{5U,19U,34U}) {
         require(call(211,{writable_handle,scratch+0x20,metadata,52,type})==success &&
-            memory.load<std::uint64_t>(metadata+(type==34?32:0))==65536,"allocation query includes reservation");
+            memory.load<std::uint64_t>(metadata+(type==34?32:0))==reserved,"allocation query matches reservation result");
         if(type!=19) require(memory.load<std::uint64_t>(metadata+(type==34?40:8))==0,"reservation preserves EOF");
     }
     constexpr std::uint64_t write_time=132537600000000000ULL,change_time=write_time+40000000;
@@ -3409,9 +3595,9 @@ std::string check_services(Xbe& image,const std::filesystem::path& disc,const st
     memory.store<std::uint64_t>(metadata+24,change_time);
     require(call(226,{writable_handle,scratch+0x20,metadata,36,4})==success,"FATX ignores a change-time-only request");
     require(call(210,{scratch+0x40,metadata})==success && memory.load<std::uint64_t>(metadata+16)==write_time &&
-        memory.load<std::uint64_t>(metadata+24)==write_time && memory.load<std::uint64_t>(metadata+32)==65536 &&
+        memory.load<std::uint64_t>(metadata+24)==write_time && memory.load<std::uint64_t>(metadata+32)==reserved &&
         memory.load<std::uint64_t>(metadata+40)==0,"path and handle report identical timestamps, allocation and EOF");
-    for(unsigned reservation:{16384U,0U}) {
+    if(reserved) for(unsigned reservation:{16384U,0U}) {
         memory.store<std::uint64_t>(metadata,reservation);
         require(call(226,{writable_handle,scratch+0x20,metadata,8,19})==success &&
             call(211,{writable_handle,scratch+0x20,metadata,24,5})==success &&
@@ -3695,8 +3881,7 @@ PerfCounters Xbox::performance_counters() const {
 void Xbox::capture_frame(const std::filesystem::path& directory) {
     auto& s=*state_;
     if(!s.gpu) throw std::runtime_error("The game has not initialized graphics yet");
-    s.gpu->capture_frame(directory,s.image.sha256);
-    try {
+    s.gpu->capture_frame(directory,s.image.sha256,[&s,directory] {
         // Guest execution is paused in the host. Stream the existing RAM
         // without a second 64 MiB allocation or speculative title-specific slices.
         std::ofstream memory_file(directory/"guest-memory.bin",std::ios::binary);
@@ -3715,7 +3900,7 @@ void Xbox::capture_frame(const std::filesystem::path& directory) {
         }
         constexpr std::array<std::uint32_t,2> end{};virtual_file.write(reinterpret_cast<const char*>(end.data()),sizeof(end));virtual_file.close();
         std::ostringstream output;
-        output<<std::format("{{\"format\":\"smbd-game-state-v1\",\"phase\":\"capture_request\",\"source_sha256\":{},\"frame\":{},\"active_thread\":{},\"gpu_cursor\":{},\"memory\":{{\"base\":0,\"size\":{},\"data\":\"guest-memory.bin\"}},\"recent_io_enabled\":{},\"audio_muted\":{},\"unlimited_render_distance\":{},\"threads\":[",
+        output<<std::format("{{\"format\":\"smbd-game-state-v1\",\"phase\":\"frame_complete\",\"source_sha256\":{},\"frame\":{},\"active_thread\":{},\"gpu_cursor\":{},\"memory\":{{\"base\":0,\"size\":{},\"data\":\"guest-memory.bin\"}},\"recent_io_enabled\":{},\"audio_muted\":{},\"unlimited_render_distance\":{},\"threads\":[",
             json(s.image.sha256),s.gpu->stats().flips,s.current?s.current->id:0,json(hex32(s.gpu_cursor)),s.ram.size(),s.host.trace_io,s.host.mute_audio,s.host.unlimited_render_distance);
         bool first=true;
         for(const auto& thread:s.threads) {
@@ -3743,9 +3928,9 @@ void Xbox::capture_frame(const std::filesystem::path& directory) {
             if(!first) output<<',';first=false;output<<std::format("{{\"ordinal\":{},\"calls\":{}}}",i,s.service_calls[i]);
         }
         write_text(directory/"game-state.json",output.str()+"]}\n",false);
-        // An explicit capture arms the existing bounded recent-I/O history.
-        s.host.trace_io=true;
-    } catch(const std::exception& error) {s.gpu->cancel_capture(error.what());throw;}
+    });
+    // Include activity from the captured frame itself.
+    s.host.trace_io=true;
 }
 const FrameCaptureStatus& Xbox::capture_status() const {
     static const FrameCaptureStatus empty;

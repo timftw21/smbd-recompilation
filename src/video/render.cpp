@@ -1070,7 +1070,8 @@ struct Renderer::Impl {
     void pack_streams(const StreamDraw&,const StreamUpload&,std::byte*) const;
     void draw_prepared_streams(const StreamDraw&,const StreamUpload&,const VertexConstants*&);
     FrameTarget make_target(std::uint32_t w,std::uint32_t h,SurfaceColor color_format=SurfaceColor::rgba8,
-                           SurfaceDepth depth_format=SurfaceDepth::z24s8,const FrameTarget* shared=nullptr,unsigned sample_count=0,unsigned scale=0) {
+                           SurfaceDepth depth_format=SurfaceDepth::z24s8,const FrameTarget* shared=nullptr,unsigned sample_count=0,unsigned scale=0,
+                            const FrameTarget* shared_depth=nullptr) {
         extent(w,h);
         FrameTarget output{w,h,color_format,depth_format};
         const auto native_color=color_format==SurfaceColor::rgb565?DXGI_FORMAT_B5G6R5_UNORM:DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1097,6 +1098,13 @@ struct Renderer::Impl {
             checked(device->CreateShaderResourceView(output.resolved.Get(),nullptr,&output.texture_view),"Target texture view");
         }
         if(depth_format==SurfaceDepth::none) return output;
+        if(shared_depth) {
+            if(shared_depth->width!=w || shared_depth->height!=h || shared_depth->depth_format!=depth_format)
+                throw std::runtime_error("Shared depth dimensions or format differ");
+            output.depth=shared_depth->depth;output.depth_view=shared_depth->depth_view;
+            output.depth_texture=shared_depth->depth_texture;output.stencil_texture=shared_depth->stencil_texture;
+            return output;
+        }
         texture.Format=depth_format==SurfaceDepth::z16?DXGI_FORMAT_R16_TYPELESS:DXGI_FORMAT_R24G8_TYPELESS;
         texture.BindFlags=D3D11_BIND_DEPTH_STENCIL|D3D11_BIND_SHADER_RESOURCE;
         checked(device->CreateTexture2D(&texture,nullptr,&output.depth), "Depth target");
@@ -1198,11 +1206,12 @@ void Renderer::image_quality(unsigned scale,unsigned quality,unsigned anisotropy
     const auto& main=r.targets.at(0);
     const auto pixels=std::size_t(main.width)*main.height*scale*scale;
     std::size_t bytes=rebuild?0:r.target_bytes;
-    std::map<ID3D11Texture2D*,std::uint32_t> colors;
+    std::map<ID3D11Texture2D*,std::uint32_t> colors,depths;
     if(rebuild) for(const auto& [id,image]:r.targets) {
         const bool shared=!colors.emplace(image.color.Get(),id).second;
+        const bool shared_depth=!depths.emplace(image.depth.Get(),id).second;
         bytes+=std::size_t(image.width)*image.height*scale*scale*
-            ((shared?0:r.color_size(image.color_format)*(samples+(samples>1?1:0)))+r.depth_size(image.depth_format)*samples);
+            ((shared?0:r.color_size(image.color_format)*(samples+(samples>1?1:0)))+(shared_depth?0:r.depth_size(image.depth_format)*samples));
     }
     const auto allocated=bytes;
     // The game creates more surfaces as it runs, up to about 7.5 full-size color
@@ -1221,9 +1230,9 @@ void Renderer::image_quality(unsigned scale,unsigned quality,unsigned anisotropy
     ComPtr<ID3D11ShaderResourceView> published_view;
     if(rebuild) {
         for(const auto& [id,image]:r.targets) {
-            const auto owner=colors.at(image.color.Get());
+            const auto owner=colors.at(image.color.Get()),z=depths.at(image.depth.Get());
             targets.emplace(id,r.make_target(image.width,image.height,image.color_format,image.depth_format,
-                owner==id?nullptr:&targets.at(owner),samples,scale));
+                owner==id?nullptr:&targets.at(owner),samples,scale,z==id?nullptr:&targets.at(z)));
         }
         if(r.window) {
             D3D11_TEXTURE2D_DESC description{};targets.at(0).resolved->GetDesc(&description);
@@ -1256,7 +1265,7 @@ void Renderer::image_quality(unsigned scale,unsigned quality,unsigned anisotropy
     r.sampler_states.rebuild([&](const SamplerKey& key) {return r.create_sampler(key);});
     if(reset_hud) r.reset_interface();
 }
-void Renderer::interface_texture(std::uint32_t id,std::uint64_t content) {
+void Renderer::interface_texture(std::uint32_t id,std::uint64_t content,bool enlarge) {
     auto& r=*impl_;
     // Ordinary 2D textures only: never render targets, cube/volume maps or
     // enlarged movie frames. Marking is idempotent and survives toggling.
@@ -1269,7 +1278,11 @@ void Renderer::interface_texture(std::uint32_t id,std::uint64_t content) {
     r.texture_base[id].Reset(); // HUD images keep their (possibly enlarged) view.
     auto& entry=r.interface_textures[id];
     entry.original=r.textures[id];entry.width=desc.Width;entry.height=desc.Height;entry.content=content;
-    r.request_interface(id,entry);
+    if(enlarge) r.request_interface(id,entry);
+}
+bool Renderer::interface_ready(std::uint32_t id) const {
+    const auto found=impl_->interface_textures.find(id);
+    return found!=impl_->interface_textures.end() && found->second.result.view;
 }
 void Renderer::finish_interface_upscales() {
     auto& r=*impl_;
@@ -1285,16 +1298,20 @@ void Renderer::hud_cache(const std::filesystem::path& directory) {
     if(error || !std::filesystem::is_directory(directory,error)) return;
     r.interface_disk=directory;r.prune_interface_disk(Impl::interface_disk_limit);
 }
-std::uint32_t Renderer::create_target(std::uint32_t width,std::uint32_t height,SurfaceColor color,SurfaceDepth depth,std::uint32_t shared_color,bool reuse_slot) {
+std::uint32_t Renderer::create_target(std::uint32_t width,std::uint32_t height,SurfaceColor color,SurfaceDepth depth,std::uint32_t shared_color,bool reuse_slot,std::uint32_t shared_depth) {
     auto& r=*impl_;extent(width,height);
     if(r.recording) throw std::runtime_error("Create render targets before frame submission");
     const auto shared=r.targets.find(shared_color);
     if(shared_color!=UINT32_MAX && (!shared_color || shared==r.targets.end()))
         throw std::runtime_error("Share the color image of an existing auxiliary target");
-    const auto required=r.target_size(width,height,color,depth,shared!=r.targets.end());
+    const auto z=r.targets.find(shared_depth);
+    if(shared_depth!=UINT32_MAX && (!shared_depth || z==r.targets.end() || depth==SurfaceDepth::none))
+        throw std::runtime_error("Share the depth image of an existing auxiliary target");
+    const auto required=r.target_size(width,height,color,z==r.targets.end()?depth:SurfaceDepth::none,shared!=r.targets.end());
     if(required>r.target_limit-r.target_bytes-r.presentation_bytes())
         throw std::runtime_error("Render target resource limit reached");
-    auto output=r.make_target(width,height,color,depth,shared==r.targets.end()?nullptr:&shared->second);
+    auto output=r.make_target(width,height,color,depth,shared==r.targets.end()?nullptr:&shared->second,
+                              0,0,z==r.targets.end()?nullptr:&z->second);
     ++r.stats.target_creations;
     const auto id=r.store_texture(output.texture_view,1,0,reuse_slot);
     r.targets.emplace(id,std::move(output));r.target_bytes+=required;
@@ -1316,43 +1333,57 @@ void Renderer::release_target(std::uint32_t id) {
     if(r.current_target==id) r.select_target(0);
     const auto& surface=found->second;
     const bool shared=std::ranges::any_of(r.targets,[&](const auto& entry){return entry.first!=id && entry.second.color==surface.color;});
-    r.target_bytes-=r.target_size(surface.width,surface.height,surface.color_format,surface.depth_format,shared);
+    const bool shared_depth=surface.depth && std::ranges::any_of(r.targets,[&](const auto& entry){return entry.first!=id && entry.second.depth==surface.depth;});
+    r.target_bytes-=r.target_size(surface.width,surface.height,surface.color_format,shared_depth?SurfaceDepth::none:surface.depth_format,shared);
     r.targets.erase(found);r.release_slot(id);
 }
 void Renderer::set_target(std::uint32_t target) {impl_->select_target(target);}
-void Renderer::grow_target(std::uint32_t target,std::uint32_t width,std::uint32_t height) {
+std::vector<std::uint32_t> Renderer::grow_target(std::uint32_t target,std::uint32_t width,std::uint32_t height) {
     auto& r=*impl_;extent(width,height);
     const auto found=r.targets.find(target);
     if(!target || found==r.targets.end() || r.recording) throw std::runtime_error("Grow an existing auxiliary target outside submission");
     const auto original=found->second;
     if(width<original.width || height<original.height) throw std::runtime_error("Target growth cannot shrink either dimension");
-    if(width==original.width && height==original.height) return;
+    if(width==original.width && height==original.height) return {};
+    // Each D3D target must bind same-sized images. Follow both kinds of
+    // sharing transitively and resize each physical texture exactly once.
     std::vector<std::uint32_t> aliases{target};
-    for(const auto& [id,image]:r.targets) if(id!=target && image.color==original.color) aliases.push_back(id);
-    unsigned channels=r.color_size(original.color_format)*(r.samples+(r.samples>1?1:0));
-    for(const auto id:aliases) channels+=r.depth_size(r.targets.at(id).depth_format)*r.samples;
+    std::map<ID3D11Texture2D*,std::uint32_t> colors,depths;
+    unsigned channels=0;
+    for(std::size_t i=0;i<aliases.size();++i) {
+        const auto id=aliases[i];
+        const auto& view=r.targets.at(id);
+        const bool color=colors.emplace(view.color.Get(),id).second;
+        const bool depth=view.depth && depths.emplace(view.depth.Get(),id).second;
+        if(color) channels+=r.color_size(view.color_format)*(r.samples+(r.samples>1?1:0));
+        if(depth) channels+=r.depth_size(view.depth_format)*r.samples;
+        if(color || depth) for(const auto& [other,image]:r.targets)
+            if(((color && image.color==view.color) || (depth && image.depth==view.depth)) &&
+               std::ranges::find(aliases,other)==aliases.end()) aliases.push_back(other);
+    }
     const auto previous=std::size_t(original.width)*original.height*channels*r.resolution_scale*r.resolution_scale;
     const auto required=std::size_t(width)*height*channels*r.resolution_scale*r.resolution_scale;
     if(required>r.target_limit-(r.target_bytes-previous)-r.presentation_bytes()) throw std::runtime_error("Render targets exceed the graphics memory budget; reduce resolution or MSAA.");
     r.unbind_textures();r.context->OMSetRenderTargets(0,nullptr,nullptr);
     for(const auto identifier:aliases) {
         const auto prior=r.targets.at(identifier);
+        const auto color=colors.at(prior.color.Get()),depth=prior.depth?depths.at(prior.depth.Get()):identifier;
         auto output=r.make_target(width,height,prior.color_format,prior.depth_format,
-            identifier==target?nullptr:&r.targets.at(target));
+            color==identifier?nullptr:&r.targets.at(color),0,0,depth==identifier?nullptr:&r.targets.at(depth));
         constexpr float black[4]{};
-        if(identifier==target) {
+        if(color==identifier) {
             r.context->ClearRenderTargetView(output.color_view.Get(),black);
             if(r.samples==1) r.context->CopySubresourceRegion(output.color.Get(),0,0,0,0,prior.color.Get(),0,nullptr);
         }
-        if(output.depth)
+        if(output.depth && depth==identifier)
             r.context->ClearDepthStencilView(output.depth_view.Get(),D3D11_CLEAR_DEPTH|(prior.depth_format==SurfaceDepth::z16?0:D3D11_CLEAR_STENCIL),1,0);
         if(r.samples>1) {
-            if(identifier==target || output.depth) {
+            if(color==identifier || (output.depth && depth==identifier)) {
                 r.multisample_copy->grow(prior.multisample_view.Get(),prior.depth_texture.Get(),prior.stencil_texture.Get(),
                     output.color_view.Get(),output.depth_view.Get(),prior.width*r.resolution_scale,prior.height*r.resolution_scale);
                 *output.dirty=true;
             }
-        } else if(output.depth) {
+        } else if(output.depth && depth==identifier) {
             // Depth/stencil resources require whole copies with matching dimensions.
             // Migrate their packed bits through ordinary typeless textures, then copy
             // the complete enlarged image back into its depth/stencil resource.
@@ -1370,6 +1401,7 @@ void Renderer::grow_target(std::uint32_t target,std::uint32_t width,std::uint32_
         r.targets.at(identifier)=std::move(output);r.textures[identifier]=r.targets.at(identifier).texture_view;
     }
     r.target_bytes=r.target_bytes-previous+required;r.select_target(r.current_target);
+    return aliases;
 }
 void Renderer::copy_target(std::uint32_t destination) {
     auto& r=*impl_;
@@ -1716,23 +1748,26 @@ std::uint32_t Renderer::upload(const TextureData& texture,bool reuse_slot) {
                 if (dimension < h) { my |= bit; bit <<= 1; }
                 if (dimension < d) { mz |= bit; bit <<= 1; }
             }
-            std::uint32_t sz=0;
-            for(unsigned z=0;z<d;++z) {
-                std::uint32_t sy = 0;
-                for (unsigned y = 0; y < h; ++y) {
-                    std::uint32_t sx = 0;
-                    for (unsigned x = 0; x < w; ++x) {
-                        auto* destination=output.data()+((std::size_t(z)*h+y)*w+x)*output_bpp;
-                        const auto* source=input_bytes.data()+(sx+sy+sz)*bpp;
-                        if(expand_luminance) {
-                            destination[0]=destination[1]=destination[2]=source[0];destination[3]=source[1];
-                        } else std::memcpy(destination,source,bpp);
-                        sx = (sx - mx) & mx;
+            // Pick the conversion once per mip. A variable-size memcpy per
+            // texel stalls the game when several textures arrive together.
+            const auto unpack=[&]<unsigned bytes,bool luminance=false>() {
+                auto* destination=output.data();
+                for(unsigned z=0,sz=0;z<d;++z,sz=(sz-mz)&mz) {
+                    for(unsigned y=0,sy=0;y<h;++y,sy=(sy-my)&my) {
+                        const auto* row=input_bytes.data()+(sz+sy)*bytes;
+                        for(unsigned x=0,sx=0;x<w;++x,sx=(sx-mx)&mx) {
+                            const auto* source=row+sx*bytes;
+                            if constexpr(luminance) {
+                                destination[0]=destination[1]=destination[2]=source[0];destination[3]=source[1];
+                            } else std::memcpy(destination,source,bytes);
+                            destination+=luminance?4:bytes;
+                        }
                     }
-                    sy = (sy - my) & my;
                 }
-                sz=(sz-mz)&mz;
-            }
+            };
+            if(expand_luminance) unpack.operator()<2,true>();
+            else if(bpp==2) unpack.operator()<2>();
+            else unpack.operator()<4>();
             pixels = output.data();
         }
         const auto upload_pitch=expand_luminance?w*4:static_cast<unsigned>(pitch);
@@ -2592,6 +2627,8 @@ std::string check_image_copy(bool warp,bool debug,unsigned antialiasing) {
     renderer.set_target(destination);renderer.clear_buffers(3,0,0.625f,0xA5);const auto original_depth=renderer.read_depth(destination);
     renderer.set_target(alias);renderer.clear(0xFF5A3C78,0.375f);const auto shared=renderer.readback();const auto alias_depth=renderer.read_depth(alias);
     renderer.set_target(destination);compare("color image shared across depth views",shared);
+    const auto alternate=renderer.create_target(8,8,SurfaceColor::rgba8,SurfaceDepth::z24s8,UINT32_MAX,true,destination);
+    cases.emplace_back("depth and stencil follow a color switch",renderer.read_depth(alternate)==original_depth);
     renderer.grow_target(copy_image,10,9);
     Image grown{10,9,std::vector<std::byte>(10*9*4)};copy(grown,shared,0,0,0,0,8,8);
     compare("shared image growth preserves pixels",grown);
@@ -2601,7 +2638,7 @@ std::string check_image_copy(bool warp,bool debug,unsigned antialiasing) {
         for(unsigned y=0;y<8;++y) if(std::memcmp(actual.data()+y*10*bytes,expected.data()+y*8*bytes,8*bytes)) return false;
         return true;
     };
-    cases.emplace_back("D24 depth and stencil survive growth",preserved(destination,original_depth,4));
+    cases.emplace_back("D24 depth and stencil survive growth",preserved(destination,original_depth,4) && preserved(alternate,original_depth,4));
     cases.emplace_back("D16 alias depth survives growth",preserved(alias,alias_depth,2));
     const auto rgb_source=renderer.create_target(3,3,SurfaceColor::rgb565,SurfaceDepth::z16);
     const auto rgb_destination=renderer.create_target(3,3,SurfaceColor::rgb565,SurfaceDepth::z16);
@@ -2628,6 +2665,7 @@ std::string check_image_copy(bool warp,bool debug,unsigned antialiasing) {
             retained&=std::memcmp(after.rgba.data()+(std::size_t(y)*after.width+x)*4,before.rgba.data()+(std::size_t(sy)*before.width+sx)*4,4)==0;
         }
         renderer.set_target(alias);retained&=renderer.readback().rgba==after.rgba;
+        retained&=renderer.read_depth(alternate)==renderer.read_depth(destination);
         const auto retained_depth=[&](std::uint32_t id,const std::vector<std::byte>& before,unsigned size) {
             const auto actual=renderer.read_depth(id);
             for(unsigned y=0;y<9*options[0];++y) for(unsigned x=0;x<10*options[0];++x) {
@@ -2969,8 +3007,9 @@ std::string check_hud_upscaling(const std::filesystem::path& directory,std::span
                 save_png(sheet,directory/(texture.name+"-4x.png"));
             }
             if(!results.empty()) results+=',';
-            results+=std::format("{{\"texture\":{},\"size\":[{},{}],\"factor\":{},\"network\":{},\"edge\":{:.4f},\"transparent\":{},\"max_difference\":{},\"mean_difference\":{:.4f},\"ms\":{:.3f}}}",
-                json(texture.name),texture.width,texture.height,factor,network,decision.edge,decision.transparent,maximum,mean,milliseconds);
+            results+=std::format("{{\"texture\":{},\"size\":[{},{}],\"factor\":{},\"network\":{},\"edge\":{:.4f},\"transparent\":{},\"compared\":{},\"max_difference\":{},\"mean_difference\":{},\"ms\":{:.3f}}}",
+                json(texture.name),texture.width,texture.height,factor,network,decision.edge,decision.transparent,synthetic,
+            synthetic?std::to_string(maximum):"null",synthetic?std::format("{:.4f}",mean):"null",milliseconds);
         }
     }
     // Throughput with a warmed upscaler: request, run and read back one texture.

@@ -277,10 +277,6 @@ void remove_stale_staging(const std::filesystem::path& root) {
     }
     for(const auto& path:stale) std::filesystem::remove_all(path);
 }
-void write_manifest(const std::filesystem::path& path,const std::set<std::filesystem::path>& files) {
-    std::string text(marker);text+='\n';for(const auto& file:files) text+=smbd::path_text(file)+'\n';
-    smbd::write_text(path,text,false);
-}
 // desktop: create or remove the desktop shortcut; empty keeps the current choice.
 void install(const std::filesystem::path& iso,const std::filesystem::path& chosen,bool copy_disc,std::optional<bool> desktop,bool registration) {
     auto root=folder_path(chosen);
@@ -288,7 +284,7 @@ void install(const std::filesystem::path& iso,const std::filesystem::path& chose
         throw std::runtime_error("Choose a shorter installation folder without links or junctions.");
     root=std::filesystem::weakly_canonical(root);
     if(same_path(module_path().parent_path(),root)) throw std::runtime_error("Run the downloaded Setup to update this installation.");
-    report(1,0,"Checking your game image");smbd::verify_install_disc(iso);cancellation();report(1,100,"Game image verified");
+    report(1,0,"Checking default.xbe in your game image");smbd::verify_install_disc(iso);cancellation();report(1,100,"Game executable verified");
     std::filesystem::create_directories(root);
     SetupLock lock(root);
     if(!std::filesystem::exists(root/"install-manifest.txt") && !empty_installation_folder(root))
@@ -298,7 +294,7 @@ void install(const std::filesystem::path& iso,const std::filesystem::path& chose
         if(std::filesystem::file_size(root/"install-manifest.txt")>256*1024) throw std::runtime_error("Invalid previous installation manifest.");
         std::ifstream input(root/"install-manifest.txt");std::string line;std::getline(input,line);
         if(line!=marker) throw std::runtime_error("This folder belongs to another program. Choose an empty installation folder.");
-        while(std::getline(input,line)) previous_files.insert(relative_path(line,true));
+        while(std::getline(input,line)) if(smbd::installed_entry(root,line)) previous_files.insert(relative_path(line,true));
         if(input.bad() || !input.eof()) throw std::runtime_error("Cannot read the previous installation manifest.");
     }
     const auto entries=payload();
@@ -329,6 +325,7 @@ void install(const std::filesystem::path& iso,const std::filesystem::path& chose
         std::filesystem::copy_file(preferences,staging/"data/local/settings.cfg");
     }
     report(3,0,"Preparing your game files");
+    if(copy_disc) copy_disc=smbd::prepare_disc_copy(root,iso,previous_files.contains("data/local/game.iso"));
     bool reuse_disc=false;
     if(copy_disc && std::filesystem::exists(root/"data/local/game.iso") && std::filesystem::equivalent(iso,root/"data/local/game.iso")) {
         std::filesystem::create_directories(staging/"data/local");std::error_code error;
@@ -340,12 +337,13 @@ void install(const std::filesystem::path& iso,const std::filesystem::path& chose
     checked(SetFileAttributesW((staging/"Uninstall.exe").c_str(),FILE_ATTRIBUTE_NORMAL)!=FALSE,"Cannot prepare the uninstaller");
     std::set<std::filesystem::path> recorded;for(const auto& entry:entries) recorded.insert(entry.path);
     recorded.insert("Uninstall.exe");recorded.insert("data/local/default.xbe");
-    if(copy_disc || previous_files.contains("data/local/game.iso")) recorded.insert("data/local/game.iso");
-    write_manifest(staging/"install-manifest.txt",recorded);
+    if(copy_disc) recorded.insert("data/local/game.iso");
+    smbd::write_install_manifest(staging/"install-manifest.txt",recorded);
     // Until every file is in place the folder's manifest also lists the previous
     // files, so an interrupted update is repaired by running Setup again.
     auto pending=recorded;pending.insert(previous_files.begin(),previous_files.end());
-    write_manifest(staging/"install-manifest.pending",pending);
+    if(!copy_disc) pending.erase("data/local/game.iso");
+    smbd::write_install_manifest(staging/"install-manifest.pending",pending);
     std::vector<std::filesystem::path> files(recorded.begin(),recorded.end());
     files.push_back("data/local/settings.cfg");cancellation();
     // Detect a running game before replacing or removing any of its application files.
@@ -384,6 +382,7 @@ void uninstall(const std::filesystem::path& chosen) {
     if(line!=marker) throw std::runtime_error("This folder is not a Super Monkey Ball Deluxe installation.");
     const auto entries=payload();std::vector<std::filesystem::path> files;
     while(std::getline(input,line)) {
+        if(!smbd::installed_entry(root,line)) continue;
         const auto file=relative_path(line,true);
         if(std::ranges::find(entries,file,&Entry::path)==entries.end() && file!="Uninstall.exe" && file!="data/local/default.xbe" && file!="data/local/game.iso")
             throw std::runtime_error("Uninstall manifest contains an unknown file. No files were removed.");
@@ -444,7 +443,7 @@ Defaults defaults() {
         std::ifstream input(manifest);std::string line;std::getline(input,line);
         if(line==marker) {
             result.copy=false;
-            while(std::getline(input,line)) if(line=="data/local/game.iso" || line=="data\\local\\game.iso") result.copy=true;
+            while(std::getline(input,line)) if(line.starts_with("data/local/game.iso") || line.starts_with("data\\local\\game.iso")) result.copy=true;
             DWORD desktop=0;size=sizeof(desktop);
             if(RegGetValueW(HKEY_CURRENT_USER,registry,L"DesktopShortcut",RRF_RT_REG_DWORD,nullptr,&desktop,&size)==ERROR_SUCCESS) result.desktop=desktop!=0;
         }
